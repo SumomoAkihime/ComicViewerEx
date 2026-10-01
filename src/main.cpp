@@ -151,7 +151,7 @@ public:
         HMENU menu = CreateMenu(), file = CreatePopupMenu(), read = CreatePopupMenu(), tag = CreatePopupMenu(), help = CreatePopupMenu();
         auto item = [](HMENU menu, UINT id, const wchar_t* title) { AppendMenuW(menu, MF_STRING, id, title); };
         item(file, Open, L"打开压缩包/图片…\tCtrl+O"); item(file, ReadFolder, L"阅读图片目录…\tCtrl+D"); item(file, Library, L"浏览漫画目录…\tCtrl+L");
-        AppendMenuW(file, MF_SEPARATOR, 0, nullptr); item(file, Passwords, L"常用密码表…"); item(file, CancelRead, L"取消读取\tEsc"); item(file, Exit, L"退出");
+        AppendMenuW(file, MF_SEPARATOR, 0, nullptr); item(file, Passwords, L"密码管理…"); item(file, CancelRead, L"取消读取\tEsc"); item(file, Exit, L"退出");
         item(read, Previous, L"上一页\t← / PgUp"); item(read, Next, L"下一页\t→ / PgDn / 空格 / 回车"); item(read, Jump, L"跳转页码…\tCtrl+G");
         AppendMenuW(read, MF_SEPARATOR, 0, nullptr); item(read, Single, L"单页\t1"); item(read, Dual, L"双页（左右排版）\t2"); item(read, DualReverse, L"双页（右左排版）"); item(read, Split, L"宽图分页\t3"); item(read, Direction, L"从右向左阅读");
         AppendMenuW(read, MF_SEPARATOR, 0, nullptr); item(read, FitPage, L"适合页面\tF"); item(read, FitWidth, L"适合宽度\tW"); item(read, FitHeight, L"适合高度\tH"); item(read, Actual, L"原始比例\t0");
@@ -440,7 +440,7 @@ public:
     void command(int id) {
         if (id == Exit) { SendMessageW(window, WM_CLOSE, 0, 0); return; }
         if (id == Fullscreen) { fullScreen(); return; }
-        if (id == About) { MessageBoxW(window, L"ComicViewerEx\n\n单击列表打开漫画，上下键连续切换；Ctrl/Shift 多选用于打标。\n点击画布左半边上一页、右半边下一页；左键拖动平移。\n←/→、PgUp/PgDn 或滚轮翻页；空格、回车下一页；Ctrl+滚轮缩放。\n鼠标中键或 F11 切换全屏，Esc 退出全屏或取消读取。\n1/2/3 切换单页、左右双页、宽图分页；右左双页通过菜单或工具栏选择。\n双页从当前任意页开始配对，Ctrl+G 可指定起页（如第 2–3 页）。\nF/W/H/0 调整适应方式。\n阅读模式、方向和适应方式全局保存，进度和缩放倍数按书保存。\n\n拖动侧栏标题至窗口左右边缘切换停靠，拖动分隔线调整宽度。\n点击路径下拉目录树，选择目录后收起。\n筛选页签勾选立即生效；打标页签勾选后添加或移除，可同时关联多个标签。底部气泡显示选中文件标签，点击切换筛选。\n密码以明文保存在程序旁 data/library.db。\n固实压缩包使用上限 512 MiB 临时缓存。\n\n使用 7-Zip、SQLite 和 libwebp，许可见随附 licenses 目录。", L"使用说明", MB_OK); return; }
+        if (id == About) { MessageBoxW(window, L"ComicViewerEx\n\n单击列表打开漫画，上下键连续切换；Ctrl/Shift 多选用于打标。\n点击画布左半边上一页、右半边下一页；左键拖动平移。\n←/→、PgUp/PgDn 或滚轮翻页；空格、回车下一页；Ctrl+滚轮缩放。\n鼠标中键或 F11 切换全屏，Esc 退出全屏或取消读取。\n1/2/3 切换单页、左右双页、宽图分页；右左双页通过菜单或工具栏选择。\n双页从当前任意页开始配对，Ctrl+G 可指定起页（如第 2–3 页）。\nF/W/H/0 调整适应方式。\n阅读模式、方向和适应方式全局保存，进度和缩放倍数按书保存。\n\n拖动侧栏标题至窗口左右边缘切换停靠，拖动分隔线调整宽度。\n点击路径下拉目录树，选择目录后收起。\n筛选页签勾选立即生效；打标页签勾选后添加或移除，可同时关联多个标签。底部气泡显示选中文件标签，点击切换筛选。\n文件 → 密码管理可按行导入、单条修改及多选删除候选密码。\n密码以明文保存在程序旁 data/library.db，修改或删除会影响所有关联文件。\n固实压缩包使用上限 512 MiB 临时缓存。\n\n使用 7-Zip、SQLite 和 libwebp，许可见随附 licenses 目录。", L"使用说明", MB_OK); return; }
         if (!store) return;
         if (id == Open || id == ReadFolder || id == Library) { auto path = selectPath(window, id != Open); if (!path.empty()) { if (id == Library) { directory = path; scan(); } else openPath(path); } }
         else if (id == DirectoryDropdown) sidebar.toggleDirectory();
@@ -550,31 +550,70 @@ public:
 };
 
 struct PasswordDialog { Application* app; std::vector<Password> rows; };
+std::vector<int> passwordSelection(HWND window) {
+    auto count = SendDlgItemMessageW(window, IDC_PASSWORD_LIST, LB_GETSELCOUNT, 0, 0);
+    if (count <= 0) return {};
+    std::vector<int> selected(static_cast<size_t>(count));
+    auto read = SendDlgItemMessageW(window, IDC_PASSWORD_LIST, LB_GETSELITEMS, count, reinterpret_cast<LPARAM>(selected.data()));
+    if (read == LB_ERR) return {};
+    selected.resize(static_cast<size_t>(read)); return selected;
+}
+void updatePasswordControls(HWND window, const PasswordDialog& data) {
+    auto count = std::max<LRESULT>(0, SendDlgItemMessageW(window, IDC_PASSWORD_LIST, LB_GETSELCOUNT, 0, 0));
+    EnableWindow(GetDlgItem(window, IDC_PASSWORD_EDIT), count == 1);
+    EnableWindow(GetDlgItem(window, IDC_PASSWORD_DELETE), count > 0);
+    auto text = L"共 " + std::to_wstring(data.rows.size()) + L" 个密码，已选 " + std::to_wstring(count) + L" 个";
+    SetDlgItemTextW(window, IDC_PASSWORD_STATUS, text.c_str());
+}
 void fillPasswords(HWND window, PasswordDialog& data) {
     data.rows = data.app->store->passwords(); SendDlgItemMessageW(window, IDC_PASSWORD_LIST, LB_RESETCONTENT, 0, 0);
     for (auto& row : data.rows) SendDlgItemMessageW(window, IDC_PASSWORD_LIST, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.value.c_str()));
+    updatePasswordControls(window, data);
 }
 INT_PTR CALLBACK passwordsProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     auto data = reinterpret_cast<PasswordDialog*>(GetWindowLongPtrW(window, DWLP_USER));
     try {
-        if (message == WM_INITDIALOG) { data = reinterpret_cast<PasswordDialog*>(l); SetWindowLongPtrW(window, DWLP_USER, l); fillPasswords(window, *data); return TRUE; }
+        if (message == WM_INITDIALOG) {
+            data = reinterpret_cast<PasswordDialog*>(l); SetWindowLongPtrW(window, DWLP_USER, l); fillPasswords(window, *data);
+            SendDlgItemMessageW(window, IDC_PASSWORD_IMPORT_TEXT, EM_SETLIMITTEXT, 0, 0);
+            SetFocus(GetDlgItem(window, IDC_PASSWORD_IMPORT_TEXT)); return FALSE;
+        }
         if (message == WM_COMMAND) {
             int id = LOWORD(w);
             if (id == IDOK || id == IDCANCEL) { EndDialog(window, id); return TRUE; }
+            if (id == IDC_PASSWORD_LIST && HIWORD(w) == LBN_SELCHANGE) { updatePasswordControls(window, *data); return TRUE; }
+            if (id == IDC_PASSWORD_IMPORT) {
+                std::wistringstream input(windowText(GetDlgItem(window, IDC_PASSWORD_IMPORT_TEXT)));
+                std::vector<std::wstring> values; std::wstring value;
+                while (std::getline(input, value)) {
+                    if (!value.empty() && value.back() == L'\r') value.pop_back();
+                    if (!value.empty()) values.push_back(value);
+                }
+                if (values.empty()) throw std::runtime_error("请在右侧文本框输入密码，每行一个。");
+                auto added = data->app->store->importPasswords(values); fillPasswords(window, *data);
+                SetDlgItemTextW(window, IDC_PASSWORD_IMPORT_TEXT, L"");
+                auto result = L"新增 " + std::to_wstring(added) + L" 个密码，跳过 " + std::to_wstring(values.size() - added) + L" 个重复项。";
+                MessageBoxW(window, result.c_str(), L"导入完成", MB_OK | MB_ICONINFORMATION);
+                SetFocus(GetDlgItem(window, IDC_PASSWORD_IMPORT_TEXT)); return TRUE;
+            }
             if (id == IDC_PASSWORD_EDIT || id == IDC_PASSWORD_DELETE) {
-                auto selected = SendDlgItemMessageW(window, IDC_PASSWORD_LIST, LB_GETCURSEL, 0, 0); if (selected < 0 || selected >= static_cast<LRESULT>(data->rows.size())) return TRUE;
-                auto row = data->rows[selected];
-                if (id == IDC_PASSWORD_DELETE) { data->app->store->deletePassword(row.id); }
-                else {
-                    if (data->app->bookPath.empty() || data->app->busy) throw std::runtime_error("请先打开用于验证的加密漫画，再修改密码");
-                    Input input{L"修改密码", L"将使用当前漫画验证，成功后才保存", row.value};
+                auto selected = passwordSelection(window); if (selected.empty()) return TRUE;
+                if (id == IDC_PASSWORD_DELETE) {
+                    auto question = L"删除所选 " + std::to_wstring(selected.size()) + L" 个常用密码？\n关联文件将不再优先使用这些密码。";
+                    if (MessageBoxW(window, question.c_str(), L"删除密码", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return TRUE;
+                    std::vector<int64_t> ids;
+                    for (int index : selected) ids.push_back(data->rows.at(index).id);
+                    data->app->store->deletePasswords(ids); fillPasswords(window, *data);
+                } else {
+                    if (selected.size() != 1) return TRUE;
+                    auto row = data->rows.at(selected.front());
+                    Input input{L"修改密码", L"直接修改候选密码，会影响所有关联文件。", row.value};
                     if (prompt(window, input)) {
-                        auto app = data->app; app->saveReading(); app->opening = app->busy = true;
-                        app->pendingPassword = input.value; app->pendingRemember = false; app->pendingPasswordReplacement = row.id; app->submitOpen();
-                        app->setStatus(L"正在验证密码修改…"); EndDialog(window, IDOK); return TRUE;
+                        data->app->store->updatePassword(row.id, input.value); fillPasswords(window, *data);
+                        SendDlgItemMessageW(window, IDC_PASSWORD_LIST, LB_SETSEL, TRUE, selected.front()); updatePasswordControls(window, *data);
                     }
                 }
-                fillPasswords(window, *data); return TRUE;
+                return TRUE;
             }
         }
     } catch (const std::exception& e) { showError(window, wide(e.what())); }

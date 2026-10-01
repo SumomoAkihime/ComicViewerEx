@@ -166,6 +166,59 @@ int main()
             require(store.bookTags(book).find(L"冒险") != std::wstring::npos, "标签重命名错误");
         }
 
+        {
+            const cv::fs::path passwordDatabase = temporary.path / L"password-management.db";
+            const cv::fs::path thirdBookPath = temporary.path / L"third-book.cbz";
+            writeFile(thirdBookPath, "third");
+            cv::Store store(passwordDatabase);
+            const std::string firstBook = store.ensureBook(renamedPath);
+            const std::string secondBook = store.ensureBook(directoryPath);
+            const std::string thirdBook = store.ensureBook(thirdBookPath);
+
+            require(store.importPasswords({L"", L" 中文 ", L"中文", L" 中文 ", L"密码B", L"密码B"}) == 3,
+                    "批量导入应忽略空值并精确保留空格和中文，同时去重");
+            require(store.importPasswords({L"", L" 中文 ", L"中文", L"密码B"}) == 0,
+                    "重复导入不应新增密码");
+            require(store.bookPassword(firstBook).empty() && store.bookPassword(secondBook).empty() &&
+                    store.bookPassword(thirdBook).empty(),
+                    "批量导入不得自动关联到书籍");
+
+            const auto imported = store.passwords();
+            require(imported.size() == 3 && imported[0].value == L" 中文 " &&
+                    imported[1].value == L"中文" && imported[2].value == L"密码B",
+                    "批量导入结果顺序或内容错误");
+            const int64_t sharedId = imported[0].id;
+            const int64_t conflictId = imported[2].id;
+            store.rememberPassword(firstBook, L" 中文 ");
+            store.rememberPassword(secondBook, L" 中文 ");
+            store.rememberPassword(thirdBook, L"中文");
+
+            store.updatePassword(sharedId, L"修改后的密码");
+            require(store.bookPassword(firstBook) == L"修改后的密码" &&
+                    store.bookPassword(secondBook) == L"修改后的密码",
+                    "修改共享密码应保留所有原关联");
+            bool duplicateUpdateFailed = false;
+            try { store.updatePassword(sharedId, L"密码B"); }
+            catch (const std::exception& exception) {
+                duplicateUpdateFailed = std::string(exception.what()).find("已存在") != std::string::npos;
+            }
+            require(duplicateUpdateFailed && store.bookPassword(firstBook) == L"修改后的密码" &&
+                    store.bookPassword(secondBook) == L"修改后的密码" &&
+                    store.passwords().size() == 3,
+                    "冲突修改应明确失败且不得丢失密码或关联");
+
+            store.deletePasswords({sharedId, sharedId});
+            require(store.bookPassword(firstBook).empty() && store.bookPassword(secondBook).empty() &&
+                    store.bookPassword(thirdBook) == L"中文" && store.passwords().size() == 2,
+                    "批量删除应去重并级联删除所选关联，不影响未选密码");
+            bool missingDeleteFailed = false;
+            try { store.deletePasswords({conflictId, INT64_C(999999999)}); }
+            catch (const std::exception&) { missingDeleteFailed = true; }
+            require(missingDeleteFailed && store.passwords().size() == 2 &&
+                    store.bookPassword(thirdBook) == L"中文",
+                    "批量删除遇到不存在 ID 时必须完整回滚");
+        }
+
         const cv::fs::path preferencesDatabase = temporary.path / L"preferences.db";
         const cv::fs::path legacyBookPath = temporary.path / L"legacy.cbz";
         writeFile(legacyBookPath, "legacy");

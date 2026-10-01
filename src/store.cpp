@@ -569,6 +569,24 @@ std::vector<Password> Store::passwords()
     return result;
 }
 
+size_t Store::importPasswords(const std::vector<std::wstring>& passwords)
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (passwords.empty()) return 0;
+
+    Transaction transaction(db_);
+    size_t added = 0;
+    for (const auto& password : passwords) {
+        if (password.empty()) continue;
+        Statement statement(db_, "INSERT OR IGNORE INTO passwords(value) VALUES(?1)", "导入密码失败");
+        statement.bindText(1, password);
+        statement.step();
+        if (sqlite3_changes(db_) != 0) ++added;
+    }
+    transaction.commit();
+    return added;
+}
+
 void Store::addPassword(const std::wstring& password)
 {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -582,11 +600,54 @@ void Store::updatePassword(int64_t id, const std::wstring& password)
 {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     requireText(password, "更新密码失败");
+    Transaction transaction(db_);
+    {
+        Statement existing(db_, "SELECT EXISTS(SELECT 1 FROM passwords WHERE id=?1)", "检查密码失败");
+        existing.bindInt64(1, id);
+        if (existing.step() != SQLITE_ROW || sqlite3_column_int(existing.get(), 0) == 0)
+            throw std::runtime_error("密码不存在");
+    }
+    {
+        Statement duplicate(db_, "SELECT EXISTS(SELECT 1 FROM passwords WHERE value=?1 AND id<>?2)",
+                            "检查重复密码失败");
+        duplicate.bindText(1, password);
+        duplicate.bindInt64(2, id);
+        if (duplicate.step() != SQLITE_ROW) fail("检查重复密码失败", db_);
+        if (sqlite3_column_int(duplicate.get(), 0) != 0)
+            throw std::runtime_error("更新密码失败: 该密码已存在");
+    }
     Statement statement(db_, "UPDATE passwords SET value=?1 WHERE id=?2", "更新密码失败");
     statement.bindText(1, password);
     statement.bindInt64(2, id);
     statement.step();
     if (sqlite3_changes(db_) == 0) throw std::runtime_error("密码不存在");
+    transaction.commit();
+}
+
+void Store::deletePasswords(const std::vector<int64_t>& ids)
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (ids.empty()) return;
+
+    std::vector<int64_t> uniqueIds;
+    uniqueIds.reserve(ids.size());
+    for (const int64_t id : ids) {
+        if (std::find(uniqueIds.begin(), uniqueIds.end(), id) == uniqueIds.end()) uniqueIds.push_back(id);
+    }
+
+    Transaction transaction(db_);
+    for (const int64_t id : uniqueIds) {
+        Statement existsStatement(db_, "SELECT EXISTS(SELECT 1 FROM passwords WHERE id=?1)", "检查密码失败");
+        existsStatement.bindInt64(1, id);
+        if (existsStatement.step() != SQLITE_ROW || sqlite3_column_int(existsStatement.get(), 0) == 0)
+            throw std::runtime_error("删除密码失败: 密码不存在");
+    }
+    for (const int64_t id : uniqueIds) {
+        Statement statement(db_, "DELETE FROM passwords WHERE id=?1", "删除密码失败");
+        statement.bindInt64(1, id);
+        statement.step();
+    }
+    transaction.commit();
 }
 
 void Store::deletePassword(int64_t id)

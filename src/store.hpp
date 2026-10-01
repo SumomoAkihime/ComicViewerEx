@@ -25,8 +25,10 @@ public:
     std::vector<Tag> bookTagItems(const std::string& book);
     bool matches(const std::string& book, const std::vector<int64_t>& tags, bool all);
     std::vector<Password> passwords();
+    size_t importPasswords(const std::vector<std::wstring>& passwords);
     void addPassword(const std::wstring& password);
     void updatePassword(int64_t id, const std::wstring& password);
+    void deletePasswords(const std::vector<int64_t>& ids);
     void deletePassword(int64_t id);
     std::wstring bookPassword(const std::string& book);
     void rememberPassword(const std::string& book, const std::wstring& password);
