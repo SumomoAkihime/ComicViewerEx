@@ -179,7 +179,8 @@ std::shared_ptr<Pixels> decodeWic(std::span<const uint8_t> data, const Cancel& c
     checkHr(stream->InitializeFromMemory(const_cast<BYTE*>(data.data()), DWORD(data.size())),
             "无法读取图像数据");
     ComPtr<IWICBitmapDecoder> decoder;
-    checkHr(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad,
+    // 按需读取 EXIF，避免异常元数据阻止有效像素解码。
+    checkHr(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand,
                                              &decoder), "不支持或损坏的图像");
     UINT frameCount = 0;
     checkHr(decoder->GetFrameCount(&frameCount), "无法读取图像帧");

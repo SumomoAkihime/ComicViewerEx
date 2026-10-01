@@ -24,7 +24,7 @@ enum Command {
     Open = 200, ReadFolder, Library, Previous, Next, Single, Dual, Split, Direction,
     FitPage, FitWidth, FitHeight, Actual, ZoomIn, ZoomOut, Fullscreen, Jump,
     Passwords, CancelRead, Refresh, TagCreate, TagRename, TagDelete, TagAdd, TagRemove, TagClear,
-    Exit, About, Recursive, MatchMode, TagsList, FilesList, DirectoryTree, TagFilter, DirectoryDropdown, TagTabs, FilterTagsList
+    Exit, About, Recursive, MatchMode, TagsList, FilesList, DirectoryTree, TagFilter, DirectoryDropdown, TagTabs, FilterTagsList, DualReverse
 };
 HINSTANCE instance;
 LRESULT CALLBACK filesProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
@@ -152,8 +152,8 @@ public:
         auto item = [](HMENU menu, UINT id, const wchar_t* title) { AppendMenuW(menu, MF_STRING, id, title); };
         item(file, Open, L"打开压缩包/图片…\tCtrl+O"); item(file, ReadFolder, L"阅读图片目录…\tCtrl+D"); item(file, Library, L"浏览漫画目录…\tCtrl+L");
         AppendMenuW(file, MF_SEPARATOR, 0, nullptr); item(file, Passwords, L"常用密码表…"); item(file, CancelRead, L"取消读取\tEsc"); item(file, Exit, L"退出");
-        item(read, Previous, L"上一页\t← / PgUp"); item(read, Next, L"下一页\t→ / PgDn / 空格"); item(read, Jump, L"跳转页码…\tCtrl+G");
-        AppendMenuW(read, MF_SEPARATOR, 0, nullptr); item(read, Single, L"单页\t1"); item(read, Dual, L"双页\t2"); item(read, Split, L"宽图分页\t3"); item(read, Direction, L"从右向左阅读");
+        item(read, Previous, L"上一页\t← / PgUp"); item(read, Next, L"下一页\t→ / PgDn / 空格 / 回车"); item(read, Jump, L"跳转页码…\tCtrl+G");
+        AppendMenuW(read, MF_SEPARATOR, 0, nullptr); item(read, Single, L"单页\t1"); item(read, Dual, L"双页（左右排版）\t2"); item(read, DualReverse, L"双页（右左排版）"); item(read, Split, L"宽图分页\t3"); item(read, Direction, L"从右向左阅读");
         AppendMenuW(read, MF_SEPARATOR, 0, nullptr); item(read, FitPage, L"适合页面\tF"); item(read, FitWidth, L"适合宽度\tW"); item(read, FitHeight, L"适合高度\tH"); item(read, Actual, L"原始比例\t0");
         item(read, ZoomIn, L"放大\t+ / Ctrl+滚轮"); item(read, ZoomOut, L"缩小\t-"); item(read, Fullscreen, L"全屏\tF11 / 鼠标中键");
         item(tag, TagCreate, L"新建标签…"); item(tag, TagRename, L"重命名选中标签…"); item(tag, TagDelete, L"删除选中标签");
@@ -164,9 +164,9 @@ public:
     void create() {
         font = CreateFontW(-MulDiv(10, GetDpiForWindow(window), 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
         mainMenu = makeMenu(); SetMenu(window, mainMenu);
-        const std::pair<int, const wchar_t*> labels[] = {{Open,L"打开"},{Library,L"目录"},{Previous,L"上一页"},{Next,L"下一页"},{Single,L"单页"},{Dual,L"双页"},{Split,L"分页"},{FitPage,L"适合页面"},{Fullscreen,L"全屏"},{CancelRead,L"取消"}};
+        const std::pair<int, const wchar_t*> labels[] = {{Open,L"打开"},{Library,L"目录"},{Previous,L"上一页"},{Next,L"下一页"},{Single,L"单页"},{Dual,L"左右双页"},{DualReverse,L"右左双页"},{Split,L"分页"},{FitPage,L"适合页面"},{Fullscreen,L"全屏"},{CancelRead,L"取消"}};
         for (auto& [id, text] : labels) buttons.push_back(control(L"BUTTON", text,
-            ((id >= Single && id <= Split) || id == FitPage) ? BS_CHECKBOX | BS_PUSHLIKE : BS_PUSHBUTTON, id));
+            ((id >= Single && id <= Split) || id == DualReverse || id == FitPage) ? BS_CHECKBOX | BS_PUSHLIKE : BS_PUSHBUTTON, id));
         sidebar.create(instance, window, font, {Recursive, MatchMode, TagsList, FilesList, DirectoryTree,
             TagCreate, TagClear, TagFilter, TagAdd, TagRemove, DirectoryDropdown, TagTabs, FilterTagsList});
         files = sidebar.files; tags = sidebar.tags; recursive = sidebar.recursive; match = sidebar.match;
@@ -197,7 +197,11 @@ public:
         const int top = full ? 0 : px(42), statusHeight = full ? 0 : px(24);
         const int tagHeight = full ? 0 : tagBar.preferredHeight(width), bottom = statusHeight + tagHeight;
         int x = px(8);
-        for (size_t i = 0; i < buttons.size(); ++i) { ShowWindow(buttons[i], full ? SW_HIDE : SW_SHOW); int w = px(i == 7 ? 86 : 65); MoveWindow(buttons[i], x, px(7), w, px(28), TRUE); x += w + px(5); }
+        for (auto button : buttons) {
+            ShowWindow(button, full ? SW_HIDE : SW_SHOW); int id = GetDlgCtrlID(button);
+            int w = px(id == FitPage ? 86 : (id == Dual || id == DualReverse) ? 75 : 65);
+            MoveWindow(button, x, px(7), w, px(28), TRUE); x += w + px(5);
+        }
         ShowWindow(status, full ? SW_HIDE : SW_SHOW);
         ShowWindow(tagBar.window, full ? SW_HIDE : SW_SHOW);
         if (!full) MoveWindow(tagBar.window, 0, std::max(0, height - bottom), width, tagHeight, TRUE);
@@ -298,11 +302,16 @@ public:
         store->setSetting("directory", directory.wstring());
     }
     void updateReadingControls() {
-        CheckMenuRadioItem(mainMenu, Single, Split, Single + preferences.mode, MF_BYCOMMAND);
+        int selected = preferences.mode == 0 ? Single : preferences.mode == 2 ? Split : preferences.rtl ? DualReverse : Dual;
+        for (int id : {Single, Dual, DualReverse, Split}) {
+            MENUITEMINFOW item{sizeof(item)}; item.fMask = MIIM_FTYPE | MIIM_STATE; item.fType = MFT_RADIOCHECK;
+            item.fState = id == selected ? MFS_CHECKED : MFS_UNCHECKED;
+            SetMenuItemInfoW(mainMenu, id, FALSE, &item);
+            Button_SetCheck(GetDlgItem(window, id), id == selected ? BST_CHECKED : BST_UNCHECKED);
+        }
         CheckMenuItem(mainMenu, Direction, MF_BYCOMMAND | (preferences.rtl ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuRadioItem(mainMenu, FitPage, Actual, FitPage + preferences.fit, MF_BYCOMMAND);
-        for (int id : {Single, Dual, Split, FitPage}) Button_SetCheck(GetDlgItem(window, id),
-            (id == FitPage ? preferences.fit == 0 : id - Single == preferences.mode) ? BST_CHECKED : BST_UNCHECKED);
+        Button_SetCheck(GetDlgItem(window, FitPage), preferences.fit == 0 ? BST_CHECKED : BST_UNCHECKED);
     }
     void saveSidebar() {
         if (!store) return;
@@ -431,19 +440,21 @@ public:
     void command(int id) {
         if (id == Exit) { SendMessageW(window, WM_CLOSE, 0, 0); return; }
         if (id == Fullscreen) { fullScreen(); return; }
-        if (id == About) { MessageBoxW(window, L"ComicViewerEx\n\n单击列表打开漫画，上下键连续切换；Ctrl/Shift 多选用于打标。\n点击画布左半边上一页、右半边下一页；左键拖动平移。\n←/→、PgUp/PgDn 或滚轮翻页；Ctrl+滚轮缩放。\n鼠标中键或 F11 切换全屏，Esc 退出全屏或取消读取。\n1/2/3 切换单页、双页、宽图分页；F/W/H/0 调整适应方式。\n阅读模式、方向和适应方式全局保存，进度和缩放倍数按书保存。\n\n拖动侧栏标题至窗口左右边缘切换停靠，拖动分隔线调整宽度。\n点击路径下拉目录树，选择目录后收起。\n筛选页签勾选立即生效；打标页签勾选后添加或移除，可同时关联多个标签。底部气泡显示选中文件标签，点击切换筛选。\n密码以明文保存在程序旁 data/library.db。\n固实压缩包使用上限 512 MiB 临时缓存。\n\n使用 7-Zip、SQLite 和 libwebp，许可见随附 licenses 目录。", L"使用说明", MB_OK); return; }
+        if (id == About) { MessageBoxW(window, L"ComicViewerEx\n\n单击列表打开漫画，上下键连续切换；Ctrl/Shift 多选用于打标。\n点击画布左半边上一页、右半边下一页；左键拖动平移。\n←/→、PgUp/PgDn 或滚轮翻页；空格、回车下一页；Ctrl+滚轮缩放。\n鼠标中键或 F11 切换全屏，Esc 退出全屏或取消读取。\n1/2/3 切换单页、左右双页、宽图分页；右左双页通过菜单或工具栏选择。\n双页从当前任意页开始配对，Ctrl+G 可指定起页（如第 2–3 页）。\nF/W/H/0 调整适应方式。\n阅读模式、方向和适应方式全局保存，进度和缩放倍数按书保存。\n\n拖动侧栏标题至窗口左右边缘切换停靠，拖动分隔线调整宽度。\n点击路径下拉目录树，选择目录后收起。\n筛选页签勾选立即生效；打标页签勾选后添加或移除，可同时关联多个标签。底部气泡显示选中文件标签，点击切换筛选。\n密码以明文保存在程序旁 data/library.db。\n固实压缩包使用上限 512 MiB 临时缓存。\n\n使用 7-Zip、SQLite 和 libwebp，许可见随附 licenses 目录。", L"使用说明", MB_OK); return; }
         if (!store) return;
         if (id == Open || id == ReadFolder || id == Library) { auto path = selectPath(window, id != Open); if (!path.empty()) { if (id == Library) { directory = path; scan(); } else openPath(path); } }
         else if (id == DirectoryDropdown) sidebar.toggleDirectory();
         else if (id == Previous) turn(-1);
         else if (id == Next) turn(1);
-        else if ((id >= Single && id <= Direction) || (id >= FitPage && id <= Actual)) {
+        else if ((id >= Single && id <= Direction) || id == DualReverse || (id >= FitPage && id <= Actual)) {
+            bool pageMode = (id >= Single && id <= Split) || id == DualReverse;
             auto changed = preferences;
-            if (id >= Single && id <= Split) changed.mode = id - Single;
+            if (id == Dual || id == DualReverse) { changed.mode = 1; changed.rtl = id == DualReverse; }
+            else if (id == Single || id == Split) changed.mode = id - Single;
             else if (id == Direction) changed.rtl = !changed.rtl;
             else changed.fit = id - FitPage;
             store->saveReadingPreferences(changed); preferences = changed; preferences.apply(state); updateReadingControls();
-            if (id >= Single && id <= Split) {
+            if (pageMode) {
                 state.half = 0; second.reset(); bitmap2.Reset(); bitmapsDirty = true;
                 if (opening) submitOpen(); else refreshPage();
             } else if (id >= FitPage && id <= Actual) { state.zoom = 1; panX = panY = 0; }
@@ -711,7 +722,7 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int show) {
             else if (message.wParam == VK_F5) id = Refresh;
             else if (message.hwnd == app.view || message.hwnd == window) {
                 switch (message.wParam) {
-                case VK_RIGHT: case VK_NEXT: case VK_SPACE: id = Next; break;
+                case VK_RIGHT: case VK_NEXT: case VK_SPACE: case VK_RETURN: id = Next; break;
                 case VK_LEFT: case VK_PRIOR: id = Previous; break;
                 case '1': id = Single; break; case '2': id = Dual; break; case '3': id = Split; break;
                 case 'F': id = FitPage; break; case 'W': id = FitWidth; break; case 'H': id = FitHeight; break; case '0': id = Actual; break;

@@ -79,6 +79,70 @@ void checkImage(const std::vector<uint8_t>& encoded, uint8_t b, uint8_t g, uint8
             "解码颜色错误");
 }
 
+std::vector<uint8_t> addExifApp1(const std::vector<uint8_t>& jpeg,
+                                 const std::vector<uint8_t>& exif) {
+    require(jpeg.size() >= 2 && jpeg[0] == 0xff && jpeg[1] == 0xd8,
+            "测试 JPEG 缺少 SOI 标记");
+    require(exif.size() + 2 <= 0xffff, "测试 EXIF 数据过大");
+    const uint16_t segmentLength = static_cast<uint16_t>(exif.size() + 2);
+    std::vector<uint8_t> result;
+    result.reserve(jpeg.size() + exif.size() + 4);
+    result.insert(result.end(), jpeg.begin(), jpeg.begin() + 2);
+    result.insert(result.end(), {0xff, 0xe1,
+                                 uint8_t(segmentLength >> 8), uint8_t(segmentLength)});
+    result.insert(result.end(), exif.begin(), exif.end());
+    result.insert(result.end(), jpeg.begin() + 2, jpeg.end());
+    return result;
+}
+
+std::vector<uint8_t> exifWithOrientation(uint16_t orientation) {
+    return {'E','x','i','f',0,0, 'I','I', 42,0, 8,0,0,0,
+            1,0, 0x12,0x01, 3,0, 1,0,0,0,
+            uint8_t(orientation),uint8_t(orientation >> 8),0,0, 0,0,0,0};
+}
+
+HRESULT decodeWithMetadataCache(const std::vector<uint8_t>& jpeg, WICDecodeOptions options) {
+    auto factory = makeFactory();
+    ComPtr<IWICStream> stream;
+    HRESULT hr = factory->CreateStream(&stream);
+    if (FAILED(hr)) return hr;
+    hr = stream->InitializeFromMemory(const_cast<BYTE*>(jpeg.data()),
+                                      static_cast<DWORD>(jpeg.size()));
+    if (FAILED(hr)) return hr;
+    ComPtr<IWICBitmapDecoder> decoder;
+    hr = factory->CreateDecoderFromStream(stream.Get(), nullptr, options, &decoder);
+    if (FAILED(hr)) return hr;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    return decoder->GetFrame(0, &frame);
+}
+
+void testJpegExif() {
+    const auto jpeg = encodeWic(GUID_ContainerFormatJpeg,
+                                {0,0,255,255, 0,0,255,255,
+                                 0,0,255,255, 0,0,255,255});
+    // EXIF 声明一个 IFD 条目，但数据在条目之前截断。
+    const auto malformed = addExifApp1(
+        jpeg, {'E','x','i','f',0,0, 'I','I', 42,0, 8,0,0,0, 1,0});
+    require(FAILED(decodeWithMetadataCache(malformed, WICDecodeMetadataCacheOnLoad)),
+            "异常 EXIF 未复现 WIC 元数据错误");
+    checkImage(malformed, 0, 0, 255);
+
+    // 灰度不受色度采样影响，可验证 EXIF 指定的 90 度旋转。
+    const auto orientationSource = encodeWic(
+        GUID_ContainerFormatJpeg,
+        {20,20,20,255, 70,70,70,255, 140,140,140,255, 220,220,220,255});
+    const auto original = cv::decodeImage(orientationSource, {});
+    const auto orientedJpeg = addExifApp1(orientationSource, exifWithOrientation(6));
+    const auto oriented = cv::decodeImage(orientedJpeg, {});
+    require(original && oriented && oriented->width == 2 && oriented->height == 2,
+            "EXIF 方向解码尺寸错误");
+    const size_t rotatedSource[] = {2, 0, 3, 1};
+    for (size_t i = 0; i < 4; ++i)
+        require(std::abs(int(oriented->bgra[i * 4]) -
+                         int(original->bgra[rotatedSource[i] * 4])) <= 2,
+                "EXIF 方向未正确保留");
+}
+
 void testWic() {
     const std::vector<uint8_t> bgra = {
         0, 0, 255, 255,       0, 255, 0, 255,
@@ -122,6 +186,7 @@ int main() {
     try {
         require(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)), "无法初始化 COM");
         testWic();
+        testJpegExif();
         testWebp();
         testErrors();
         CoUninitialize();

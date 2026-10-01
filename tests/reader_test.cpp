@@ -27,6 +27,13 @@ int main() {
             event = wait(reader.load(0,state)); require(event->first && event->second && event->page == 0, "双页失败");
             event = wait(reader.load(2,state)); require(event->first && !event->second, "横图应单独显示");
             event = wait(reader.load(1,state,true)); require(event->page == 0 && event->second, "双页回翻失败");
+            for (bool rtl : {false, true}) {
+                state.rtl = rtl;
+                event = wait(reader.load(3,state)); require(event->page == 3 && event->second && event->state.rtl == rtl, "双页应允许从偶数页起配");
+                event = wait(reader.load(4,state,true)); require(event->page == 3 && event->second, "回翻应保留偶数页起配");
+                event = wait(reader.load(5,state)); require(event->page == 5 && event->first && !event->second, "末页应允许单独显示");
+            }
+            state.rtl = false;
             state.mode = 2;
             event = wait(reader.load(2,state,true)); require(event->state.half == 1, "分页回翻位置错误");
             state.mode = 0;
