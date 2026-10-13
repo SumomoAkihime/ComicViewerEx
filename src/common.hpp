@@ -53,7 +53,7 @@ struct ReadingPreferences {
         if (mode != 2) state.half = 0;
     }
 };
-struct BookRow { std::string id; fs::path path; uint64_t size{}; std::wstring tags; };
+struct BookRow { std::string id; fs::path path; uint64_t size{}; std::wstring tags; uint64_t created{}, modified{}; };
 struct Tag { int64_t id{}; std::wstring name; };
 struct Password { int64_t id{}; std::wstring value; };
 }

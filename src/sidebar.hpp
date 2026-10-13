@@ -7,6 +7,9 @@
 namespace cv {
 inline constexpr UINT WM_SIDEBAR_LAYOUT = WM_APP + 10;
 inline constexpr UINT WM_DIRECTORY_SELECTED = WM_APP + 11;
+inline constexpr UINT WM_FILE_COLUMNS_CHANGED = WM_APP + 14;
+
+enum class FileColumn { Name, Tags, Size, Created, Modified };
 
 // 目录、标签和虚拟文件列表共用一个可停靠容器；读取逻辑仍由主窗口负责。
 class Sidebar {
@@ -26,13 +29,20 @@ public:
     void toggleDirectory();
     void closeDirectory(bool restoreFocus = false);
     bool preTranslate(const MSG& message);
+    FileColumn fileColumn(int physicalIndex) const;
+    std::wstring fileColumnsSetting() const;
+    void restoreFileColumns(const std::wstring& setting);
+    void setFileSort(FileColumn column, bool descending);
     void destroy();
 private:
     static LRESULT CALLBACK procedure(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK childProcedure(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+    static LRESULT CALLBACK headerProcedure(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
     int px(int value) const;
     HWND control(const wchar_t* type, const wchar_t* text, DWORD style, int id, DWORD extended = 0);
     void arrange();
+    void applyFileColumns();
+    void updateFileSortIndicators();
     HTREEITEM addDirectory(HTREEITEM parent, const std::wstring& label, const fs::path& path);
     void expandDirectory(HTREEITEM node);
     void selectCurrentDirectory();
@@ -46,6 +56,9 @@ private:
     std::unordered_map<HTREEITEM, fs::path> paths_;
     std::unordered_set<HTREEITEM> expanded_;
     bool sizing_{}, docking_{}, populating_{}, closingDirectoryClick_{};
+    std::vector<FileColumn> fileColumns_{FileColumn::Name, FileColumn::Tags, FileColumn::Size};
+    FileColumn sortColumn_{FileColumn::Name};
+    bool sortDescending_{};
     int selectedFiles_{}, selectedFilters_{};
 };
 }

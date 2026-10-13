@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <unordered_map>
 
@@ -24,12 +25,23 @@ enum Command {
     Open = 200, ReadFolder, Library, Previous, Next, Single, Dual, Split, Direction,
     FitPage, FitWidth, FitHeight, Actual, ZoomIn, ZoomOut, Fullscreen, Jump,
     Passwords, CancelRead, Refresh, TagCreate, TagRename, TagDelete, TagAdd, TagRemove, TagClear,
-    Exit, About, Recursive, MatchMode, TagsList, FilesList, DirectoryTree, TagFilter, DirectoryDropdown, TagTabs, FilterTagsList, DualReverse
+    Exit, About, Recursive, MatchMode, TagsList, FilesList, DirectoryTree, TagFilter, DirectoryDropdown, TagTabs, FilterTagsList, DualReverse,
+    PreviousBook, NextBook
 };
+enum class BookStart { Saved, First, Last };
 HINSTANCE instance;
 LRESULT CALLBACK filesProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 
 void showError(HWND owner, const std::wstring& text) { MessageBoxW(owner, text.c_str(), L"ComicViewerEx", MB_OK | MB_ICONWARNING); }
+uint64_t fileTimeValue(const FILETIME& value) { return (static_cast<uint64_t>(value.dwHighDateTime) << 32) | value.dwLowDateTime; }
+std::wstring fileTimeText(uint64_t value) {
+    if (!value) return L"—";
+    FILETIME utc{static_cast<DWORD>(value), static_cast<DWORD>(value >> 32)}, local{}; SYSTEMTIME time{};
+    if (!FileTimeToLocalFileTime(&utc, &local) || !FileTimeToSystemTime(&local, &time)) return L"—";
+    wchar_t text[32]{};
+    swprintf_s(text, L"%04u-%02u-%02u %02u:%02u", time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute);
+    return text;
+}
 std::wstring windowText(HWND window) {
     int length = GetWindowTextLengthW(window);
     std::wstring value(length + 1, L'\0'); GetWindowTextW(window, value.data(), length + 1); value.resize(length); return value;
@@ -85,7 +97,11 @@ private:
                     if (generation_ != request.generation) throw Cancelled{};
                     std::error_code error;
                     if (!file.is_regular_file(error) || !isArchive(file.path())) return;
-                    BookRow row; row.path = file.path(); row.id = fileIdentity(row.path); row.size = file.file_size(error);
+                    WIN32_FILE_ATTRIBUTE_DATA attributes{};
+                    if (!GetFileAttributesExW(file.path().c_str(), GetFileExInfoStandard, &attributes)) return;
+                    BookRow row; row.path = file.path(); row.id = fileIdentity(row.path);
+                    row.size = (static_cast<uint64_t>(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
+                    row.created = fileTimeValue(attributes.ftCreationTime); row.modified = fileTimeValue(attributes.ftLastWriteTime);
                     if (!store_.matches(row.id, request.tags, request.all)) return;
                     row.tags = store_.bookTags(row.id); event->rows.push_back(std::move(row));
                 };
@@ -123,6 +139,9 @@ public:
     uint64_t readerGeneration{}, catalogGeneration{};
     bool opening{}, busy{}, full{}, applyingTags{}, shuttingDown{};
     bool tagContextPending{};
+    bool revealOpenedBook{};
+    FileColumn sortColumn{FileColumn::Name};
+    bool sortDescending{};
     std::optional<std::wstring> pendingPassword;
     bool pendingRemember{};
     int64_t pendingPasswordReplacement{};
@@ -152,7 +171,8 @@ public:
         auto item = [](HMENU menu, UINT id, const wchar_t* title) { AppendMenuW(menu, MF_STRING, id, title); };
         item(file, Open, L"打开压缩包/图片…\tCtrl+O"); item(file, ReadFolder, L"阅读图片目录…\tCtrl+D"); item(file, Library, L"浏览漫画目录…\tCtrl+L");
         AppendMenuW(file, MF_SEPARATOR, 0, nullptr); item(file, Passwords, L"密码管理…"); item(file, CancelRead, L"取消读取\tEsc"); item(file, Exit, L"退出");
-        item(read, Previous, L"上一页\t← / PgUp"); item(read, Next, L"下一页\t→ / PgDn / 空格 / 回车"); item(read, Jump, L"跳转页码…\tCtrl+G");
+        item(read, Previous, L"上一页\t← / PgUp / Backspace"); item(read, Next, L"下一页\t→ / PgDn / 空格 / 回车"); item(read, Jump, L"跳转页码…\tCtrl+G");
+        item(read, PreviousBook, L"上一本"); item(read, NextBook, L"下一本");
         AppendMenuW(read, MF_SEPARATOR, 0, nullptr); item(read, Single, L"单页\t1"); item(read, Dual, L"双页（左右排版）\t2"); item(read, DualReverse, L"双页（右左排版）"); item(read, Split, L"宽图分页\t3"); item(read, Direction, L"从右向左阅读");
         AppendMenuW(read, MF_SEPARATOR, 0, nullptr); item(read, FitPage, L"适合页面\tF"); item(read, FitWidth, L"适合宽度\tW"); item(read, FitHeight, L"适合高度\tH"); item(read, Actual, L"原始比例\t0");
         item(read, ZoomIn, L"放大\t+ / Ctrl+滚轮"); item(read, ZoomOut, L"缩小\t-"); item(read, Fullscreen, L"全屏\tF11 / 鼠标中键");
@@ -164,7 +184,7 @@ public:
     void create() {
         font = CreateFontW(-MulDiv(10, GetDpiForWindow(window), 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
         mainMenu = makeMenu(); SetMenu(window, mainMenu);
-        const std::pair<int, const wchar_t*> labels[] = {{Open,L"打开"},{Library,L"目录"},{Previous,L"上一页"},{Next,L"下一页"},{Single,L"单页"},{Dual,L"左右双页"},{DualReverse,L"右左双页"},{Split,L"分页"},{FitPage,L"适合页面"},{Fullscreen,L"全屏"},{CancelRead,L"取消"}};
+        const std::pair<int, const wchar_t*> labels[] = {{Open,L"打开"},{Library,L"目录"},{Previous,L"上一页"},{Next,L"下一页"},{PreviousBook,L"上一本"},{NextBook,L"下一本"},{Single,L"单页"},{Dual,L"左右双页"},{DualReverse,L"右左双页"},{Split,L"分页"},{FitPage,L"适合页面"},{Fullscreen,L"全屏"},{CancelRead,L"取消"}};
         for (auto& [id, text] : labels) buttons.push_back(control(L"BUTTON", text,
             ((id >= Single && id <= Split) || id == DualReverse || id == FitPage) ? BS_CHECKBOX | BS_PUSHLIKE : BS_PUSHBUTTON, id));
         sidebar.create(instance, window, font, {Recursive, MatchMode, TagsList, FilesList, DirectoryTree,
@@ -179,7 +199,7 @@ public:
         D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf());
         DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(writeFactory.GetAddressOf()));
         if (writeFactory) writeFactory->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, static_cast<float>(px(18)), L"zh-CN", &textFormat);
-        DragAcceptFiles(window, TRUE); updateReadingControls(); layout();
+        DragAcceptFiles(window, TRUE); updateReadingControls(); updateBookControls(); layout();
     }
     int px(int n) { return MulDiv(n, GetDpiForWindow(window), 96); }
     void refreshFonts() {
@@ -194,14 +214,16 @@ public:
         if (!view || !status || !sidebar.window) return;
         RECT rect{}; GetClientRect(window, &rect); int width = rect.right, height = rect.bottom;
         SendMessageW(status, WM_SIZE, 0, 0);
-        const int top = full ? 0 : px(42), statusHeight = full ? 0 : px(24);
+        const int statusHeight = full ? 0 : px(24);
         const int tagHeight = full ? 0 : tagBar.preferredHeight(width), bottom = statusHeight + tagHeight;
-        int x = px(8);
+        int x = px(8), y = px(7);
         for (auto button : buttons) {
             ShowWindow(button, full ? SW_HIDE : SW_SHOW); int id = GetDlgCtrlID(button);
             int w = px(id == FitPage ? 86 : (id == Dual || id == DualReverse) ? 75 : 65);
-            MoveWindow(button, x, px(7), w, px(28), TRUE); x += w + px(5);
+            if (x > px(8) && x + w > width - px(8)) { x = px(8); y += px(35); }
+            MoveWindow(button, x, y, w, px(28), TRUE); x += w + px(5);
         }
+        const int top = full ? 0 : y + px(35);
         ShowWindow(status, full ? SW_HIDE : SW_SHOW);
         ShowWindow(tagBar.window, full ? SW_HIDE : SW_SHOW);
         if (!full) MoveWindow(tagBar.window, 0, std::max(0, height - bottom), width, tagHeight, TRUE);
@@ -213,6 +235,10 @@ public:
     void initialize() {
         store = std::make_unique<Store>(executableDir() / L"data" / L"library.db");
         preferences = store->readingPreferences(); preferences.apply(state); updateReadingControls();
+        auto sortSetting = store->setting("files.sort", L"0");
+        if (sortSetting.size() == 1 && sortSetting[0] >= L'0' && sortSetting[0] <= L'4') sortColumn = static_cast<FileColumn>(sortSetting[0] - L'0');
+        sortDescending = store->setting("files.sort.desc") == L"1";
+        sidebar.restoreFileColumns(store->setting("files.columns", L"0,1,2")); sidebar.setFileSort(sortColumn, sortDescending);
         sidebar.right = store->setting("sidebar.side") == L"right";
         try { sidebar.widthDip = std::clamp(std::stoi(store->setting("sidebar.width", L"380")), 280, 10000); } catch (...) { sidebar.widthDip = 380; }
         layout();
@@ -232,8 +258,8 @@ public:
         refreshTags();
         directory = store->setting("directory");
         if (!directory.empty() && fs::is_directory(directory, ec)) scan();
-        if (!commandLine.empty()) openPath(commandLine);
-        else { const auto last = store->setting("lastBook"); if (!last.empty() && fs::exists(fs::path(last), ec)) openPath(last, !directory.empty() && fs::is_directory(directory, ec)); }
+        if (!commandLine.empty()) { revealOpenedBook = true; openPath(commandLine); }
+        else { const auto last = store->setting("lastBook"); if (!last.empty() && fs::exists(fs::path(last), ec)) { revealOpenedBook = true; openPath(last, !directory.empty() && fs::is_directory(directory, ec)); } }
     }
     void refreshTags() {
         if (!store) return;
@@ -318,6 +344,68 @@ public:
         store->setSetting("sidebar.side", sidebar.right ? L"right" : L"left");
         store->setSetting("sidebar.width", std::to_wstring(sidebar.widthDip));
     }
+    int currentBookIndex() const {
+        if (bookPath.empty()) return -1;
+        auto current = lower(bookPath.lexically_normal().wstring());
+        for (int i = 0; i < static_cast<int>(rows.size()); ++i)
+            if (lower(rows[i].path.lexically_normal().wstring()) == current) return i;
+        return -1;
+    }
+    void updateBookControls() {
+        int index = currentBookIndex();
+        for (auto [id, enabled] : {std::pair{PreviousBook, index > 0}, std::pair{NextBook, index >= 0 && index + 1 < static_cast<int>(rows.size())}}) {
+            EnableWindow(GetDlgItem(window, id), enabled);
+            EnableMenuItem(mainMenu, id, MF_BYCOMMAND | (enabled ? MF_ENABLED : MF_GRAYED));
+        }
+    }
+    void selectBookRow(int index) {
+        if (index < 0 || index >= static_cast<int>(rows.size())) return;
+        ListView_SetItemState(files, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_SetItemState(files, index, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(files, index, FALSE); requestTagContext();
+    }
+    void revealCurrentBook() {
+        if (!revealOpenedBook || listedDirectory != directory) return;
+        int index = currentBookIndex();
+        if (index >= 0) { selectBookRow(index); revealOpenedBook = false; }
+    }
+    void sortRows(std::vector<BookRow>& items) const {
+        std::stable_sort(items.begin(), items.end(), [this](const BookRow& a, const BookRow& b) {
+            auto compareText = [](const std::wstring& first, const std::wstring& second) {
+                return naturalLess(first, second) ? -1 : naturalLess(second, first) ? 1 : 0;
+            };
+            int result = 0;
+            if (sortColumn == FileColumn::Name) result = compareText(a.path.filename().wstring(), b.path.filename().wstring());
+            else if (sortColumn == FileColumn::Tags) result = compareText(a.tags, b.tags);
+            else {
+                uint64_t first = sortColumn == FileColumn::Size ? a.size : sortColumn == FileColumn::Created ? a.created : a.modified;
+                uint64_t second = sortColumn == FileColumn::Size ? b.size : sortColumn == FileColumn::Created ? b.created : b.modified;
+                result = first < second ? -1 : first > second ? 1 : 0;
+            }
+            if (!result) return naturalLess(a.path.wstring(), b.path.wstring());
+            return sortDescending ? result > 0 : result < 0;
+        });
+    }
+    void sortFileList(int physicalColumn) {
+        auto column = sidebar.fileColumn(physicalColumn);
+        bool descending = column == sortColumn ? !sortDescending : false;
+        store->setSetting("files.sort", std::to_wstring(static_cast<int>(column)));
+        store->setSetting("files.sort.desc", descending ? L"1" : L"0");
+        sortColumn = column; sortDescending = descending; sidebar.setFileSort(sortColumn, sortDescending);
+        auto event = std::make_unique<CatalogEvent>(); event->generation = catalogGeneration; event->rows = rows;
+        acceptCatalog(std::move(event), true);
+        if (first && !busy) updateStatus();
+    }
+    std::wstring fileText(const BookRow& row, int physicalColumn) const {
+        switch (sidebar.fileColumn(physicalColumn)) {
+        case FileColumn::Name: return row.path.filename().wstring();
+        case FileColumn::Tags: return row.tags;
+        case FileColumn::Size: return std::to_wstring(row.size / 1024 / 1024) + L" MiB";
+        case FileColumn::Created: return fileTimeText(row.created);
+        case FileColumn::Modified: return fileTimeText(row.modified);
+        }
+        return {};
+    }
     void submitOpen() {
         opening = busy = true;
         readerGeneration = reader->open(bookPath, bookId, state, pendingPassword, pendingRemember, pendingPasswordReplacement);
@@ -326,7 +414,7 @@ public:
     void saveReading() {
         if (store && !bookId.empty() && first && !opening) store->saveReading(bookId, state);
     }
-    void openPath(fs::path path, bool keepCatalog = false) {
+    void openPath(fs::path path, bool keepCatalog = false, BookStart start = BookStart::Saved) {
         if (!reader) return;
         std::error_code ec;
         std::wstring chosenImage;
@@ -339,17 +427,26 @@ public:
         auto id = store->ensureBook(absolute); auto saved = store->reading(id);
         bookPath = absolute; bookId = id; state = saved; preferences.apply(state);
         if (!chosenImage.empty()) state.entry = chosenImage;
+        if (start != BookStart::Saved) { state.entry.clear(); state.page = start == BookStart::First ? 0 : std::numeric_limits<int>::max(); state.half = start == BookStart::Last ? 1 : 0; }
         state.mode = std::clamp(state.mode, 0, 2); state.fit = std::clamp(state.fit, 0, 3); state.half = std::clamp(state.half, 0, 1); state.zoom = std::clamp(state.zoom, .05, 16.0);
         entries.clear(); first.reset(); second.reset(); bitmap1.Reset(); bitmap2.Reset(); opening = busy = true; requestedPage = state.page;
         panX = panY = 0; pendingPassword.reset(); pendingRemember = false; pendingPasswordReplacement = 0;
         submitOpen();
-        if (!keepCatalog) { directory = fs::is_directory(absolute, ec) ? absolute : absolute.parent_path(); scan(); SetFocus(view); }
+        if (!keepCatalog) { revealOpenedBook = true; directory = fs::is_directory(absolute, ec) ? absolute : absolute.parent_path(); scan(); SetFocus(view); }
         SetWindowTextW(window, (bookPath.filename().wstring() + L" — ComicViewerEx").c_str()); InvalidateRect(view, nullptr, FALSE);
-        requestTagContext();
+        revealCurrentBook(); updateBookControls(); requestTagContext();
     }
     void openListItem(int index) {
+        revealOpenedBook = false;
         if (index < 0 || index >= static_cast<int>(rows.size()) || GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_SHIFT) < 0) return;
         openPath(rows[index].path, true);
+    }
+    bool adjacentBook(int delta, bool pageBoundary = false) {
+        int current = currentBookIndex(), index = current + delta;
+        if (current < 0 || index < 0 || index >= static_cast<int>(rows.size())) return false;
+        revealOpenedBook = false;
+        openPath(rows[index].path, true, pageBoundary ? (delta > 0 ? BookStart::First : BookStart::Last) : BookStart::Saved);
+        selectBookRow(index); return true;
     }
     void refreshPage(bool backwards = false) {
         if (!reader || entries.empty() || opening) return;
@@ -361,6 +458,9 @@ public:
             if ((delta > 0 && state.half == 0) || (delta < 0 && state.half == 1)) { state.half = delta > 0 ? 1 : 0; panX = panY = 0; saveReading(); updateStatus(); InvalidateRect(view, nullptr, FALSE); return; }
         }
         int step = delta > 0 && state.mode == 1 && second ? 2 : 1;
+        if (!busy && ((delta > 0 && requestedPage + step >= static_cast<int>(entries.size())) || (delta < 0 && requestedPage == 0))) {
+            adjacentBook(delta > 0 ? 1 : -1, true); return;
+        }
         int next = std::clamp(requestedPage + delta * step, 0, static_cast<int>(entries.size()) - 1);
         if (next == requestedPage) return;
         requestedPage = next; state.half = 0; refreshPage(delta < 0);
@@ -392,12 +492,13 @@ public:
         state.page = event->state.page; state.entry = event->state.entry; state.half = event->state.half; preferences.apply(state);
         requestedPage = state.page; first = std::move(event->first); second = std::move(event->second);
         busy = false; bitmapsDirty = true; panX = panY = 0; saveReading(); updateStatus(); updateReadingControls(); InvalidateRect(view, nullptr, FALSE);
+        revealCurrentBook(); updateBookControls();
     }
-    void acceptCatalog(std::unique_ptr<CatalogEvent> event) {
+    void acceptCatalog(std::unique_ptr<CatalogEvent> event, bool sorting = false) {
         if (event->generation != catalogGeneration) return;
         std::vector<fs::path> selected;
         fs::path focused, topPath;
-        if (listedDirectory == directory) {
+        if (sorting || listedDirectory == directory) {
             for (int i = -1; (i = ListView_GetNextItem(files, i, LVNI_SELECTED)) != -1;)
                 if (i < static_cast<int>(rows.size())) selected.push_back(rows[i].path);
             int index = ListView_GetNextItem(files, -1, LVNI_FOCUSED);
@@ -406,8 +507,8 @@ public:
             if (index >= 0 && index < static_cast<int>(rows.size())) topPath = rows[index].path;
         }
         ListView_SetItemState(files, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
-        rows = std::move(event->rows); ListView_SetItemCountEx(files, static_cast<int>(rows.size()), LVSICF_NOSCROLL); InvalidateRect(files, nullptr, TRUE);
-        listedDirectory = directory;
+        sortRows(event->rows); rows = std::move(event->rows); ListView_SetItemCountEx(files, static_cast<int>(rows.size()), LVSICF_NOSCROLL); InvalidateRect(files, nullptr, TRUE);
+        if (!sorting) listedDirectory = directory;
         for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
             UINT flags = std::find(selected.begin(), selected.end(), rows[i].path) != selected.end() ? LVIS_SELECTED : 0;
             if (rows[i].path == focused) flags |= LVIS_FOCUSED;
@@ -417,9 +518,11 @@ public:
                 if (ListView_GetItemRect(files, i, &item, LVIR_BOUNDS)) ListView_Scroll(files, 0, (i - ListView_GetTopIndex(files)) * (item.bottom - item.top));
             }
         }
-        if (!event->error.empty()) setStatus(event->error);
-        else if (!busy) setStatus(L"目录中 " + std::to_wstring(rows.size()) + L" 个匹配压缩包" + (first ? L"　|　" + std::to_wstring(state.page + 1) + L" / " + std::to_wstring(entries.size()) + L" 页" : L""));
-        requestTagContext();
+        if (!sorting) {
+            if (!event->error.empty()) setStatus(event->error);
+            else if (!busy) setStatus(L"目录中 " + std::to_wstring(rows.size()) + L" 个匹配压缩包" + (first ? L"　|　" + std::to_wstring(state.page + 1) + L" / " + std::to_wstring(entries.size()) + L" 页" : L""));
+        }
+        revealCurrentBook(); updateBookControls(); requestTagContext();
     }
     void fullScreen() {
         sidebar.closeDirectory();
@@ -440,12 +543,30 @@ public:
     void command(int id) {
         if (id == Exit) { SendMessageW(window, WM_CLOSE, 0, 0); return; }
         if (id == Fullscreen) { fullScreen(); return; }
-        if (id == About) { MessageBoxW(window, L"ComicViewerEx\n\n单击列表打开漫画，上下键连续切换；Ctrl/Shift 多选用于打标。\n点击画布左半边上一页、右半边下一页；左键拖动平移。\n←/→、PgUp/PgDn 或滚轮翻页；空格、回车下一页；Ctrl+滚轮缩放。\n鼠标中键或 F11 切换全屏，Esc 退出全屏或取消读取。\n1/2/3 切换单页、左右双页、宽图分页；右左双页通过菜单或工具栏选择。\n双页从当前任意页开始配对，Ctrl+G 可指定起页（如第 2–3 页）。\nF/W/H/0 调整适应方式。\n阅读模式、方向和适应方式全局保存，进度和缩放倍数按书保存。\n\n拖动侧栏标题至窗口左右边缘切换停靠，拖动分隔线调整宽度。\n点击路径下拉目录树，选择目录后收起。\n筛选页签勾选立即生效；打标页签勾选后添加或移除，可同时关联多个标签。底部气泡显示选中文件标签，点击切换筛选。\n文件 → 密码管理可按行导入、单条修改及多选删除候选密码。\n密码以明文保存在程序旁 data/library.db，修改或删除会影响所有关联文件。\n固实压缩包使用上限 512 MiB 临时缓存。\n\n使用 7-Zip、SQLite 和 libwebp，许可见随附 licenses 目录。", L"使用说明", MB_OK); return; }
+        if (id == About) {
+            MessageBoxW(window, L"ComicViewerEx\n\n单击列表打开漫画，上下键连续切换；Ctrl/Shift 多选用于打标。\n"
+                L"上一本／下一本按当前列表排序切书，恢复各书进度；末页继续向后翻进入下一本首页，首页向前翻进入上一本末页。\n"
+                L"启动恢复阅读时，列表选中当前文件并滚动到可见位置。\n"
+                L"点击列表标题切换升降序；右键标题选择标签、大小、创建时间、修改时间列。\n"
+                L"点击画布左半边上一页、右半边下一页；左键拖动平移。\n"
+                L"←/→、PgUp/PgDn 或滚轮翻页；Backspace 上一页；空格、回车下一页；Ctrl+滚轮缩放。\n"
+                L"鼠标中键或 F11 切换全屏，Esc 退出全屏或取消读取。\n"
+                L"1/2/3 切换单页、左右双页、宽图分页；右左双页通过菜单或工具栏选择。\n"
+                L"双页从当前任意页开始配对，Ctrl+G 可指定起页（如第 2–3 页）。\nF/W/H/0 调整适应方式。\n"
+                L"阅读模式、方向和适应方式全局保存，进度和缩放倍数按书保存。\n\n"
+                L"拖动侧栏标题至窗口左右边缘切换停靠，拖动分隔线调整宽度。\n点击路径下拉目录树，选择目录后收起。\n"
+                L"筛选页签勾选立即生效；打标页签勾选后添加或移除，可同时关联多个标签。底部气泡显示选中文件标签，点击切换筛选。\n"
+                L"文件 → 密码管理可按行导入、单条修改及多选删除候选密码。\n"
+                L"密码以明文保存在程序旁 data/library.db，修改或删除会影响所有关联文件。\n固实压缩包使用上限 512 MiB 临时缓存。\n\n"
+                L"使用 7-Zip、SQLite 和 libwebp，许可见随附 licenses 目录。", L"使用说明", MB_OK); return;
+        }
         if (!store) return;
         if (id == Open || id == ReadFolder || id == Library) { auto path = selectPath(window, id != Open); if (!path.empty()) { if (id == Library) { directory = path; scan(); } else openPath(path); } }
         else if (id == DirectoryDropdown) sidebar.toggleDirectory();
         else if (id == Previous) turn(-1);
         else if (id == Next) turn(1);
+        else if (id == PreviousBook) adjacentBook(-1);
+        else if (id == NextBook) adjacentBook(1);
         else if ((id >= Single && id <= Direction) || id == DualReverse || (id >= FitPage && id <= Actual)) {
             bool pageMode = (id >= Single && id <= Split) || id == DualReverse;
             auto changed = preferences;
@@ -683,6 +804,7 @@ LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) {
         case WM_DPICHANGED: { auto r = reinterpret_cast<RECT*>(l); app->refreshFonts(); SetWindowPos(window, nullptr, r->left, r->top, r->right-r->left, r->bottom-r->top, SWP_NOZORDER); app->layout(); return 0; }
         case WM_GETMINMAXINFO: reinterpret_cast<MINMAXINFO*>(l)->ptMinTrackSize = {app->px(850), app->px(650)}; return 0;
         case WM_SIDEBAR_LAYOUT: app->layout(); if (w) app->saveSidebar(); return 0;
+        case WM_FILE_COLUMNS_CHANGED: if (app->store) app->store->setSetting("files.columns", app->sidebar.fileColumnsSetting()); return 0;
         case WM_DIRECTORY_SELECTED: app->directory = app->sidebar.directory(); app->scan(); return 0;
         case WM_TAG_CONTEXT: app->refreshTagContext(); return 0;
         case WM_TAG_FILTER_TOGGLE: app->toggleTagFilter(static_cast<int64_t>(w)); return 0;
@@ -696,10 +818,11 @@ LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) {
                 if (header->code == LVN_GETDISPINFOW) {
                     auto info = reinterpret_cast<NMLVDISPINFOW*>(l); int i = info->item.iItem;
                     if (i >= 0 && i < static_cast<int>(app->rows.size()) && (info->item.mask & LVIF_TEXT)) {
-                        auto& row = app->rows[i]; std::wstring text = info->item.iSubItem == 0 ? row.path.filename().wstring() : info->item.iSubItem == 1 ? row.tags : std::to_wstring(row.size / 1024 / 1024) + L" MiB";
+                        std::wstring text = app->fileText(app->rows[i], info->item.iSubItem);
                         wcsncpy_s(info->item.pszText, info->item.cchTextMax, text.c_str(), _TRUNCATE);
                     }
-                } else if (header->code == NM_CLICK) app->openListItem(reinterpret_cast<NMITEMACTIVATE*>(l)->iItem);
+                } else if (header->code == LVN_COLUMNCLICK) app->sortFileList(reinterpret_cast<NMLISTVIEW*>(l)->iSubItem);
+                else if (header->code == NM_CLICK) app->openListItem(reinterpret_cast<NMITEMACTIVATE*>(l)->iItem);
                 else if (header->code == LVN_KEYDOWN && reinterpret_cast<NMLVKEYDOWN*>(l)->wVKey == VK_RETURN) app->openListItem(ListView_GetNextItem(app->files, -1, LVNI_FOCUSED));
                 else if (header->code == LVN_ITEMCHANGED || header->code == LVN_ODSTATECHANGED) app->requestTagContext();
             } else if (header->hwndFrom == app->sidebar.filterTags && header->code == LVN_ITEMCHANGED && !app->applyingTags) {
@@ -762,7 +885,7 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int show) {
             else if (message.hwnd == app.view || message.hwnd == window) {
                 switch (message.wParam) {
                 case VK_RIGHT: case VK_NEXT: case VK_SPACE: case VK_RETURN: id = Next; break;
-                case VK_LEFT: case VK_PRIOR: id = Previous; break;
+                case VK_LEFT: case VK_PRIOR: case VK_BACK: id = Previous; break;
                 case '1': id = Single; break; case '2': id = Dual; break; case '3': id = Split; break;
                 case 'F': id = FitPage; break; case 'W': id = FitWidth; break; case 'H': id = FitHeight; break; case '0': id = Actual; break;
                 case VK_ADD: case VK_OEM_PLUS: id = ZoomIn; break; case VK_SUBTRACT: case VK_OEM_MINUS: id = ZoomOut; break;

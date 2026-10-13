@@ -2,6 +2,30 @@
 #include <windowsx.h>
 
 namespace cv {
+namespace {
+constexpr FileColumn allFileColumns[] = {FileColumn::Name, FileColumn::Tags, FileColumn::Size, FileColumn::Created, FileColumn::Modified};
+const wchar_t* fileColumnTitle(FileColumn column) {
+    switch (column) {
+    case FileColumn::Name: return L"文件名";
+    case FileColumn::Tags: return L"标签";
+    case FileColumn::Size: return L"大小";
+    case FileColumn::Created: return L"创建时间";
+    case FileColumn::Modified: return L"修改时间";
+    }
+    return L"";
+}
+int fileColumnWidth(FileColumn column, int dpi) {
+    switch (column) {
+    case FileColumn::Name: return MulDiv(110, dpi, 96);
+    case FileColumn::Tags: return MulDiv(100, dpi, 96);
+    case FileColumn::Size: return MulDiv(72, dpi, 96);
+    case FileColumn::Created:
+    case FileColumn::Modified: return MulDiv(160, dpi, 96);
+    }
+    return MulDiv(100, dpi, 96);
+}
+}
+
 int Sidebar::px(int value) const { return MulDiv(value, GetDpiForWindow(owner_), 96); }
 
 HWND Sidebar::control(const wchar_t* type, const wchar_t* text, DWORD style, int id, DWORD extended) {
@@ -49,11 +73,8 @@ void Sidebar::create(HINSTANCE instance, HWND owner, HFONT font, Controls ids) {
     control(L"BUTTON", L"清除筛选", BS_PUSHBUTTON | WS_TABSTOP, ids.clear);
     files = control(WC_LISTVIEWW, L"", LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | WS_TABSTOP, ids.files, WS_EX_CLIENTEDGE);
     ListView_SetExtendedListViewStyle(files, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    const wchar_t* columns[] = {L"文件名", L"标签", L"大小"};
-    for (int i = 0; i < 3; ++i) {
-        LVCOLUMNW column{LVCF_TEXT | LVCF_WIDTH}; column.pszText = const_cast<wchar_t*>(columns[i]); column.cx = px(100);
-        ListView_InsertColumn(files, i, &column);
-    }
+    applyFileColumns();
+    SetWindowSubclass(ListView_GetHeader(files), headerProcedure, 5, reinterpret_cast<DWORD_PTR>(this));
     control(L"BUTTON", L"添加所选标签", BS_PUSHBUTTON | WS_TABSTOP, ids.add);
     control(L"BUTTON", L"移除所选标签", BS_PUSHBUTTON | WS_TABSTOP, ids.remove);
     popup_ = CreateWindowExW(WS_EX_TOOLWINDOW, L"ComicViewerEx.DirectoryPopup", nullptr,
@@ -115,8 +136,111 @@ void Sidebar::arrange() {
     y += px(33);
     const int listHeight = std::max(px(60), static_cast<int>(area.bottom) - y - px(8));
     move(files, px(8), y, inner, listHeight);
-    ListView_SetColumnWidth(files, 0, std::max(px(110), inner - px(180)));
-    ListView_SetColumnWidth(files, 1, px(100)); ListView_SetColumnWidth(files, 2, px(72));
+    int fixedWidth = 0, nameIndex = -1;
+    for (int i = 0; i < static_cast<int>(fileColumns_.size()); ++i) {
+        auto column = fileColumns_[i];
+        if (column == FileColumn::Name) nameIndex = i;
+        else fixedWidth += fileColumnWidth(column, GetDpiForWindow(owner_));
+    }
+    if (nameIndex >= 0) ListView_SetColumnWidth(files, nameIndex, std::max(px(110), inner - fixedWidth - px(4)));
+    for (int i = 0; i < static_cast<int>(fileColumns_.size()); ++i)
+        if (fileColumns_[i] != FileColumn::Name) ListView_SetColumnWidth(files, i, fileColumnWidth(fileColumns_[i], GetDpiForWindow(owner_)));
+}
+
+FileColumn Sidebar::fileColumn(int physicalIndex) const {
+    return physicalIndex >= 0 && physicalIndex < static_cast<int>(fileColumns_.size()) ? fileColumns_[physicalIndex] : FileColumn::Name;
+}
+
+std::wstring Sidebar::fileColumnsSetting() const {
+    std::wstring setting;
+    for (auto column : fileColumns_) {
+        if (!setting.empty()) setting += L',';
+        setting += static_cast<wchar_t>(L'0' + static_cast<int>(column));
+    }
+    return setting;
+}
+
+void Sidebar::restoreFileColumns(const std::wstring& setting) {
+    bool valid = !setting.empty();
+    bool included[5]{};
+    size_t position = 0;
+    while (valid && position < setting.size()) {
+        if (setting[position] < L'0' || setting[position] > L'4') { valid = false; break; }
+        included[setting[position++] - L'0'] = true;
+        if (position == setting.size()) break;
+        if (setting[position++] != L',' || position == setting.size()) valid = false;
+    }
+    if (!valid) {
+        fileColumns_ = {FileColumn::Name, FileColumn::Tags, FileColumn::Size};
+    } else {
+        included[0] = true;
+        fileColumns_.clear();
+        for (auto column : allFileColumns) if (included[static_cast<int>(column)]) fileColumns_.push_back(column);
+    }
+    applyFileColumns();
+    arrange();
+}
+
+void Sidebar::applyFileColumns() {
+    if (!files) return;
+    while (ListView_DeleteColumn(files, 0)) {}
+    int index = 0;
+    for (auto columnId : fileColumns_) {
+        LVCOLUMNW column{LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM};
+        column.pszText = const_cast<wchar_t*>(fileColumnTitle(columnId));
+        column.cx = fileColumnWidth(columnId, GetDpiForWindow(owner_));
+        column.iSubItem = index;
+        ListView_InsertColumn(files, index++, &column);
+    }
+    updateFileSortIndicators();
+}
+
+void Sidebar::setFileSort(FileColumn column, bool descending) {
+    sortColumn_ = column; sortDescending_ = descending;
+    updateFileSortIndicators();
+}
+
+void Sidebar::updateFileSortIndicators() {
+    if (!files) return;
+    HWND header = ListView_GetHeader(files);
+    for (int i = 0; i < static_cast<int>(fileColumns_.size()); ++i) {
+        HDITEMW item{}; item.mask = HDI_FORMAT;
+        if (!Header_GetItem(header, i, &item)) continue;
+        item.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
+        if (fileColumns_[i] == sortColumn_) item.fmt |= sortDescending_ ? HDF_SORTDOWN : HDF_SORTUP;
+        Header_SetItem(header, i, &item);
+    }
+}
+
+LRESULT CALLBACK Sidebar::headerProcedure(HWND header, UINT message, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data) {
+    auto self = reinterpret_cast<Sidebar*>(data);
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(header, headerProcedure, id);
+    if (message == WM_CONTEXTMENU) {
+        HMENU menu = CreatePopupMenu();
+        for (auto column : allFileColumns) {
+            UINT state = std::find(self->fileColumns_.begin(), self->fileColumns_.end(), column) != self->fileColumns_.end() ? MF_CHECKED : MF_UNCHECKED;
+            if (column == FileColumn::Name) state |= MF_DISABLED | MF_GRAYED;
+            AppendMenuW(menu, MF_STRING | state, static_cast<UINT>(column) + 1, fileColumnTitle(column));
+        }
+        POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        if (point.x == -1 && point.y == -1) { GetCursorPos(&point); }
+        UINT selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, self->owner_, nullptr);
+        DestroyMenu(menu);
+        if (selected >= 1 && selected <= 5) {
+            auto column = static_cast<FileColumn>(selected - 1);
+            if (column != FileColumn::Name) {
+                auto columns = self->fileColumns_;
+                auto found = std::find(columns.begin(), columns.end(), column);
+                if (found == columns.end()) columns.push_back(column); else columns.erase(found);
+                std::wstring setting;
+                for (auto item : columns) { if (!setting.empty()) setting += L','; setting += static_cast<wchar_t>(L'0' + static_cast<int>(item)); }
+                self->restoreFileColumns(setting);
+                SendMessageW(self->owner_, WM_FILE_COLUMNS_CHANGED, 0, 0);
+            }
+        }
+        return 0;
+    }
+    return DefSubclassProc(header, message, w, l);
 }
 
 bool Sidebar::tagging() const { return TabCtrl_GetCurSel(tagTabs) == 1; }
