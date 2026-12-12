@@ -219,6 +219,59 @@ int main()
                     "批量删除遇到不存在 ID 时必须完整回滚");
         }
 
+        const cv::fs::path bookmarkDatabase = temporary.path / L"bookmarks.db";
+        const cv::fs::path bookmarkPath = temporary.path / L"bookmark-book.cbz";
+        const cv::fs::path movedBookmarkPath = temporary.path / L"bookmark-renamed.cbz";
+        writeFile(bookmarkPath, "bookmark");
+        std::string bookmarkBook;
+        int64_t bookmarkId{};
+        {
+            cv::Store store(bookmarkDatabase);
+            bookmarkBook = store.ensureBook(bookmarkPath);
+            const auto folder = store.ensureBook(directoryPath);
+            require(store.bookmarks().empty(), "新数据库不应自动产生书签");
+            cv::ReadingState position;
+            position.entry = L"子目录/第5页.jpg"; position.page = 4; position.half = 1; position.zoom = 1.25;
+            store.saveBookmark(bookmarkBook, position);
+            auto rows = store.bookmarks(); require(rows.size() == 1, "未保存书签");
+            bookmarkId = rows.front().id;
+            position.zoom = 1.5; store.saveBookmark(bookmarkBook, position);
+            rows = store.bookmarks();
+            require(rows.size() == 1 && rows.front().id == bookmarkId && rows.front().state.zoom == 1.5,
+                    "相同位置应更新原书签而非新增");
+            position.half = 0; store.saveBookmark(bookmarkBook, position);
+            position.entry = L"子目录/第8页.jpg"; position.page = 7; store.saveBookmark(bookmarkBook, position);
+            store.saveBookmark(folder, position);
+            require(store.bookmarks().size() == 4, "一本漫画应允许多个位置及半页书签，其他漫画应独立");
+            require(store.reading(bookmarkBook).entry.empty(), "保存书签不应写入旧阅读进度");
+            position.entry.clear(); bool rejected = false;
+            try { store.saveBookmark(bookmarkBook, position); } catch (const std::exception&) { rejected = true; }
+            require(rejected && store.bookmarks().size() == 4, "无效书签不得入库");
+        }
+        cv::fs::rename(bookmarkPath, movedBookmarkPath);
+        {
+            cv::Store store(bookmarkDatabase);
+            require(store.ensureBook(movedBookmarkPath) == bookmarkBook, "改名后书签文件身份错误");
+            const auto rows = store.bookmarks();
+            auto found = std::find_if(rows.begin(), rows.end(), [&](const auto& item) { return item.id == bookmarkId; });
+            require(rows.size() == 4 && found != rows.end() && found->path == movedBookmarkPath &&
+                    found->state.entry == L"子目录/第5页.jpg" && found->state.page == 4 &&
+                    found->state.half == 1 && found->state.zoom == 1.5,
+                    "书签重启持久化或同卷改名错误");
+            store.deleteBookmark(bookmarkId);
+            bool rejected = false;
+            try { store.deleteBookmark(bookmarkId); } catch (const std::exception&) { rejected = true; }
+            require(rejected && store.bookmarks().size() == 3, "删除书签不应影响其他位置，重复删除应报错");
+        }
+        require(SetFileAttributesW(bookmarkDatabase.c_str(), FILE_ATTRIBUTE_READONLY) != FALSE, "无法设置只读书签数据库");
+        bool readonlyBookmarkFailed = false;
+        cv::ReadingState readonlyPosition; readonlyPosition.entry = L"只读测试.jpg";
+        try { cv::Store readonly(bookmarkDatabase); readonly.saveBookmark(bookmarkBook, readonlyPosition); }
+        catch (const std::exception&) { readonlyBookmarkFailed = true; }
+        SetFileAttributesW(bookmarkDatabase.c_str(), FILE_ATTRIBUTE_NORMAL);
+        require(readonlyBookmarkFailed, "只读书签数据库应明确报错");
+        { cv::Store store(bookmarkDatabase); require(store.bookmarks().size() == 3, "只读失败不应增加书签"); }
+
         const cv::fs::path preferencesDatabase = temporary.path / L"preferences.db";
         const cv::fs::path legacyBookPath = temporary.path / L"legacy.cbz";
         writeFile(legacyBookPath, "legacy");

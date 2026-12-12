@@ -78,15 +78,19 @@ def main():
         header = user.SendMessageW(files, 0x101F, 0, 0)
         y = rect(header).bottom - rect(files).top + px(10)
         point = px(40) | (y << 16)
+        click_point = w.POINT(px(40), y); user.ClientToScreen(files, c.byref(click_point))
+        user.SetCursorPos(click_point.x, click_point.y)
         user.PostMessageW(files, 0x0201, 1, point); user.PostMessageW(files, 0x0202, 0, point)
         gui.wait_for(lambda: user.SendMessageW(files, 0x1032, 0, 0) == 1)
         thread = user.GetWindowThreadProcessId(active.hwnd, None)
         def focused():
             info = ThreadInfo(); info.cbSize = c.sizeof(info)
             assert user.GetGUIThreadInfo(thread, c.byref(info))
-            return info.focus
+            return info.focus if not info.capture else None
+        # 启动已选中首行，不能仅按选中数量判断点击已处理；须等抬起并获得列表焦点。
+        gui.wait_for(lambda: focused() == files)
         for key, name in [(0x28, 'B.cbz'), (0x26, 'A.cbz')] * 5:
-            user.SendMessageW(files, 0x0100, key, 0)
+            user.SendMessageW(files, 0x0100, key, 1)
             gui.wait_for(lambda: gui.text(active.hwnd).startswith(name))
         gui.wait_for(lambda: '第 1–2' in gui.text(active.status))
         assert focused() == files, '加载完成抢走列表焦点'

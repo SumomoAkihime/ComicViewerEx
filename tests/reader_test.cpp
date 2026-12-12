@@ -24,6 +24,17 @@ int main() {
             auto id = store.ensureBook(root/L"漫画.cbz");
             auto event = wait(reader.open(root/L"漫画.cbz",id,{})); require(event->kind == ReaderEvent::Opened, "普通包打开失败");
             auto state = event->state; state.mode = 1;
+            ReadingState marked;
+            marked.entry = event->entries[2].name; marked.page = 0; marked.half = 1; marked.mode = 2; marked.zoom = 1.5;
+            event = wait(reader.open(root/L"漫画.cbz",id,marked));
+            require(event->kind == ReaderEvent::Opened && event->page == 2 && event->state.half == 1 && event->state.zoom == 1.5,
+                    "书签应按完整条目定位，并保留半页与缩放");
+            marked.entry = L"不存在的书签图片.png";
+            event = wait(reader.open(root/L"漫画.cbz",id,marked));
+            require(event->kind == ReaderEvent::Error, "失效书签不应静默显示其他页面");
+            event = wait(reader.open(root/L"漫画.cbz",id,{}));
+            require(event->kind == ReaderEvent::Opened && event->page == 0 && event->state.half == 0 && event->state.zoom == 1.0,
+                    "普通打开应从第一页开始，不恢复上次书签位置");
             event = wait(reader.load(0,state)); require(event->first && event->second && event->page == 0, "双页失败");
             event = wait(reader.load(2,state)); require(event->first && !event->second, "横图应单独显示");
             event = wait(reader.load(1,state,true)); require(event->page == 0 && event->second, "双页回翻失败");

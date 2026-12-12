@@ -24,6 +24,7 @@ user.EnumChildWindows.argtypes = [w.HWND,callback,w.LPARAM]
 user.GetWindowThreadProcessId.argtypes = [w.HWND,c.POINTER(w.DWORD)]
 user.GetClassNameW.argtypes = [w.HWND,w.LPWSTR,c.c_int]
 user.GetDlgItem.argtypes = [w.HWND,c.c_int]; user.GetDlgItem.restype = w.HWND
+user.IsWindow.argtypes = [w.HWND]
 user.SendMessageW.argtypes = [w.HWND,w.UINT,w.WPARAM,w.LPARAM]; user.SendMessageW.restype = c.c_ssize_t
 user.PostMessageW.argtypes = [w.HWND,w.UINT,w.WPARAM,w.LPARAM]
 user.GetWindowTextW.argtypes = [w.HWND,w.LPWSTR,c.c_int]
@@ -192,7 +193,45 @@ def main():
         results['fullscreen_user_resources']=[before_resources,after_resources]
         results['tests'].append('普通阅读、连续回翻、双页与全屏窗口命令通过')
         active.close(); active=None
-        active=App(); active.page(1); results['tests'].append('重启恢复上次书籍与双页模式通过'); active.close(); active=None
+        active=App(); active.page(1); results['tests'].append('重启从上次书籍第一页开始，保留全局双页模式');
+        active.command(205); wait_for(lambda:text(active.status).startswith('第 1 /'))
+        canvas=next(h for h,name in windows(active.process.pid,active.hwnd) if name=='ComicViewerEx.Canvas')
+        user.PostMessageW(canvas,0x0100,0x23,1); active.page(200)
+        user.PostMessageW(canvas,0x0100,0x24,1); active.page(1)
+        active.command(204); active.page(2); active.command(242)
+        wait_for(lambda:text(active.status).startswith('书签已保存'))
+        wait_for(lambda:sqlite_count(OUT/'data/library.db','bookmarks')==1)
+        active.command(204); active.page(3); active.command(243)
+        bookmark_window=wait_for(lambda:next((h for h,name in windows(active.process.pid)
+            if name=='#32770' and user.GetDlgItem(h,1020)),None))
+        bookmark_list=user.GetDlgItem(bookmark_window,1020)
+        wait_for(lambda:user.SendMessageW(bookmark_list,0x1004,0,0)==1)
+        user.SendMessageW(bookmark_list,0x0100,0x24,1)
+        user.PostMessageW(bookmark_window,0x0111,1021,0); active.page(2)
+        active.command(243)
+        bookmark_window=wait_for(lambda:next((h for h,name in windows(active.process.pid)
+            if name=='#32770' and user.GetDlgItem(h,1020)),None))
+        bookmark_list=user.GetDlgItem(bookmark_window,1020)
+        wait_for(lambda:user.SendMessageW(bookmark_list,0x1004,0,0)==1)
+        user.SendMessageW(bookmark_list,0x0100,0x24,1)
+        for answer in [7,6]:
+            user.PostMessageW(bookmark_window,0x0111,1022,0)
+            confirm=wait_for(lambda:next((h for h,name in windows(active.process.pid)
+                if name=='#32770' and text(h)=='删除书签'),None))
+            user.PostMessageW(confirm,0x0111,answer,0)
+            wait_for(lambda:not user.IsWindow(confirm))
+            wait_for(lambda:sqlite_count(OUT/'data/library.db','bookmarks')==(1 if answer==7 else 0))
+        wait_for(lambda:user.SendMessageW(bookmark_list,0x1004,0,0)==0)
+        user.PostMessageW(bookmark_window,0x0111,1,0)
+        wait_for(lambda:not user.IsWindow(bookmark_window))
+        active.command(242); wait_for(lambda:text(active.status).startswith('书签已保存'))
+        active.command(204); active.page(3); active.close(); active=None
+        active=App(); active.page(1)
+        assert sqlite_count(OUT/'data/library.db','reading')==0, '普通阅读不应自动写入旧进度表'
+        with sqlite3.connect(OUT/'data/library.db') as db:
+            assert db.execute('select page,half from bookmarks').fetchall()==[(1,0)], '翻页或退出不应更新手动书签'
+        results['tests'].append('Home/End、手动书签跳转、删除确认与取消、重启首页及书签不随翻页自动更新')
+        active.close(); active=None
         active=App(FIX/'漫画.cbz'); active.page(1)
         active.command(207); active.page(1); active.command(204); active.page(2); active.command(204); active.page(3)
         active.command(204); wait_for(lambda:'后半页' in text(active.status)); screenshot(active.hwnd,OUT/'05-split.png')

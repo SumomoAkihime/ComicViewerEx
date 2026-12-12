@@ -7,7 +7,7 @@ import zipfile
 
 ROOT=Path(__file__).resolve().parents[1]
 DIST=ROOT/'dist'
-VERSION='1.3.0'
+VERSION='1.4.0'
 NAME=f'ComicViewerEx-{VERSION}-win-x64'
 
 def main():

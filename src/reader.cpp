@@ -96,7 +96,11 @@ void Reader::process(const Request& request) {
                 if (source_->entries().empty()) throw std::runtime_error("没有找到支持的图片");
                 auto& entries = source_->entries();
                 page = std::clamp(state.page, 0, static_cast<int>(entries.size()) - 1);
-                for (int i = 0; i < static_cast<int>(entries.size()); ++i) if (entries[i].name == state.entry) { page = i; break; }
+                if (!state.entry.empty() && entries[page].name != state.entry) {
+                    auto found = std::find_if(entries.begin(), entries.end(), [&](const auto& entry) { return entry.name == state.entry; });
+                    if (found == entries.end()) throw std::runtime_error("指定图片条目已不存在，无法跳转到该位置");
+                    page = static_cast<int>(found - entries.begin());
+                }
                 activePage_ = page;
                 pixels(page, cancelled, progress); // Content-encrypted ZIP/RAR is validated here.
                 checkCancel(cancelled);

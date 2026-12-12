@@ -2,6 +2,7 @@
 #include "resource.h"
 #include "sidebar.hpp"
 #include "tag_bar.hpp"
+#include "toolbar_icons.hpp"
 #include <commctrl.h>
 #include <d2d1.h>
 #include <dwrite.h>
@@ -26,9 +27,21 @@ enum Command {
     FitPage, FitWidth, FitHeight, Actual, ZoomIn, ZoomOut, Fullscreen, Jump,
     Passwords, CancelRead, Refresh, TagCreate, TagRename, TagDelete, TagAdd, TagRemove, TagClear,
     Exit, About, Recursive, MatchMode, TagsList, FilesList, DirectoryTree, TagFilter, DirectoryDropdown, TagTabs, FilterTagsList, DualReverse,
-    PreviousBook, NextBook
+    PreviousBook, NextBook, FirstPage, LastPage, AddBookmark, Bookmarks
 };
-enum class BookStart { Saved, First, Last };
+enum class BookStart { First, Last };
+struct ToolbarButton { int id; const wchar_t* text; ToolbarIcon icon; bool group{}; };
+constexpr ToolbarButton toolbarButtons[] = {
+    {Open,L"打开压缩包／图片",ToolbarIcon::Open}, {Library,L"浏览漫画目录",ToolbarIcon::Library},
+    {PreviousBook,L"上一本",ToolbarIcon::PreviousBook,true}, {FirstPage,L"第一页（Home）",ToolbarIcon::First},
+    {Previous,L"上一页（←／Backspace）",ToolbarIcon::Previous}, {Next,L"下一页（→／回车）",ToolbarIcon::Next},
+    {LastPage,L"最后一页（End）",ToolbarIcon::Last}, {NextBook,L"下一本",ToolbarIcon::NextBook},
+    {Single,L"单页",ToolbarIcon::Single,true}, {Dual,L"左右双页",ToolbarIcon::Dual},
+    {DualReverse,L"右左双页",ToolbarIcon::DualReverse}, {Split,L"宽图分页",ToolbarIcon::Split},
+    {FitPage,L"适合页面",ToolbarIcon::FitPage},
+    {AddBookmark,L"添加当前页书签（Ctrl+B）",ToolbarIcon::AddBookmark,true}, {Bookmarks,L"书签管理",ToolbarIcon::Bookmarks},
+    {Fullscreen,L"全屏（F11／鼠标中键）",ToolbarIcon::Fullscreen,true}, {CancelRead,L"取消读取（Esc）",ToolbarIcon::Cancel}
+};
 HINSTANCE instance;
 LRESULT CALLBACK filesProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 
@@ -159,34 +172,47 @@ public:
     ComPtr<IDWriteTextFormat> textFormat;
     bool bitmapsDirty{true};
     std::vector<HWND> buttons;
+    std::vector<HICON> buttonIcons;
+    HWND buttonTips{};
     std::wstring statusText{L"就绪"};
 
-    void setStatus(const std::wstring& text) { statusText = text; SendMessageW(status, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(text.c_str())); }
+    void setStatus(const std::wstring& text) { statusText = text; SendMessageW(status, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(text.c_str())); updatePageControls(); }
     HWND control(const wchar_t* type, const wchar_t* text, DWORD style, int id, DWORD extended = 0) {
         HWND child = CreateWindowExW(extended, type, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 100, 28, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
         SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE); return child;
     }
     HMENU makeMenu() {
-        HMENU menu = CreateMenu(), file = CreatePopupMenu(), read = CreatePopupMenu(), tag = CreatePopupMenu(), help = CreatePopupMenu();
+        HMENU menu = CreateMenu(), file = CreatePopupMenu(), read = CreatePopupMenu(), bookmarks = CreatePopupMenu(), tag = CreatePopupMenu(), help = CreatePopupMenu();
         auto item = [](HMENU menu, UINT id, const wchar_t* title) { AppendMenuW(menu, MF_STRING, id, title); };
         item(file, Open, L"打开压缩包/图片…\tCtrl+O"); item(file, ReadFolder, L"阅读图片目录…\tCtrl+D"); item(file, Library, L"浏览漫画目录…\tCtrl+L");
         AppendMenuW(file, MF_SEPARATOR, 0, nullptr); item(file, Passwords, L"密码管理…"); item(file, CancelRead, L"取消读取\tEsc"); item(file, Exit, L"退出");
         item(read, Previous, L"上一页\t← / PgUp / Backspace"); item(read, Next, L"下一页\t→ / PgDn / 空格 / 回车"); item(read, Jump, L"跳转页码…\tCtrl+G");
         item(read, PreviousBook, L"上一本"); item(read, NextBook, L"下一本");
+        item(read, FirstPage, L"第一页\tHome"); item(read, LastPage, L"最后一页\tEnd");
         AppendMenuW(read, MF_SEPARATOR, 0, nullptr); item(read, Single, L"单页\t1"); item(read, Dual, L"双页（左右排版）\t2"); item(read, DualReverse, L"双页（右左排版）"); item(read, Split, L"宽图分页\t3"); item(read, Direction, L"从右向左阅读");
         AppendMenuW(read, MF_SEPARATOR, 0, nullptr); item(read, FitPage, L"适合页面\tF"); item(read, FitWidth, L"适合宽度\tW"); item(read, FitHeight, L"适合高度\tH"); item(read, Actual, L"原始比例\t0");
         item(read, ZoomIn, L"放大\t+ / Ctrl+滚轮"); item(read, ZoomOut, L"缩小\t-"); item(read, Fullscreen, L"全屏\tF11 / 鼠标中键");
         item(tag, TagCreate, L"新建标签…"); item(tag, TagRename, L"重命名选中标签…"); item(tag, TagDelete, L"删除选中标签");
         AppendMenuW(tag, MF_SEPARATOR, 0, nullptr); item(tag, TagAdd, L"为选中文件添加所选标签"); item(tag, TagRemove, L"从选中文件移除所选标签"); item(tag, TagClear, L"清除标签筛选");
         item(help, About, L"使用说明与关于");
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(file), L"文件"); AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(read), L"阅读"); AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(tag), L"标签"); AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(help), L"帮助"); return menu;
+        item(bookmarks, AddBookmark, L"添加当前页书签\tCtrl+B"); item(bookmarks, Bookmarks, L"书签管理…");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(file), L"文件"); AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(read), L"阅读"); AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(bookmarks), L"书签"); AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(tag), L"标签"); AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(help), L"帮助"); return menu;
     }
     void create() {
         font = CreateFontW(-MulDiv(10, GetDpiForWindow(window), 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
         mainMenu = makeMenu(); SetMenu(window, mainMenu);
-        const std::pair<int, const wchar_t*> labels[] = {{Open,L"打开"},{Library,L"目录"},{Previous,L"上一页"},{Next,L"下一页"},{PreviousBook,L"上一本"},{NextBook,L"下一本"},{Single,L"单页"},{Dual,L"左右双页"},{DualReverse,L"右左双页"},{Split,L"分页"},{FitPage,L"适合页面"},{Fullscreen,L"全屏"},{CancelRead,L"取消"}};
-        for (auto& [id, text] : labels) buttons.push_back(control(L"BUTTON", text,
-            ((id >= Single && id <= Split) || id == DualReverse || id == FitPage) ? BS_CHECKBOX | BS_PUSHLIKE : BS_PUSHBUTTON, id));
+        buttonTips = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+            CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, window, nullptr, instance, nullptr);
+        for (const auto& item : toolbarButtons) {
+            int id = item.id;
+            auto button = control(L"BUTTON", item.text, BS_ICON | BS_FLAT |
+                (((id >= Single && id <= Split) || id == DualReverse || id == FitPage) ? BS_CHECKBOX | BS_PUSHLIKE : BS_PUSHBUTTON), id);
+            buttons.push_back(button);
+            TOOLINFOW tip{sizeof(tip)}; tip.uFlags = TTF_IDISHWND | TTF_SUBCLASS; tip.hwnd = window;
+            tip.uId = reinterpret_cast<UINT_PTR>(button); tip.lpszText = const_cast<wchar_t*>(item.text);
+            SendMessageW(buttonTips, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tip));
+        }
+        refreshToolbarIcons();
         sidebar.create(instance, window, font, {Recursive, MatchMode, TagsList, FilesList, DirectoryTree,
             TagCreate, TagClear, TagFilter, TagAdd, TagRemove, DirectoryDropdown, TagTabs, FilterTagsList});
         files = sidebar.files; tags = sidebar.tags; recursive = sidebar.recursive; match = sidebar.match;
@@ -199,9 +225,19 @@ public:
         D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf());
         DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(writeFactory.GetAddressOf()));
         if (writeFactory) writeFactory->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, static_cast<float>(px(18)), L"zh-CN", &textFormat);
-        DragAcceptFiles(window, TRUE); updateReadingControls(); updateBookControls(); layout();
+        DragAcceptFiles(window, TRUE); updateReadingControls(); updateBookControls(); updatePageControls(); layout();
     }
     int px(int n) { return MulDiv(n, GetDpiForWindow(window), 96); }
+    void refreshToolbarIcons() {
+        if (buttonIcons.empty()) buttonIcons.resize(buttons.size());
+        for (size_t i = 0; i < buttons.size(); ++i) {
+            HICON icon = createToolbarIcon(toolbarButtons[i].icon, GetDpiForWindow(window));
+            if (!icon) throw std::runtime_error("创建工具栏图标失败");
+            SendMessageW(buttons[i], BM_SETIMAGE, IMAGE_ICON, reinterpret_cast<LPARAM>(icon));
+            if (buttonIcons[i]) DestroyIcon(buttonIcons[i]);
+            buttonIcons[i] = icon;
+        }
+    }
     void refreshFonts() {
         HFONT replacement = CreateFontW(-MulDiv(10, GetDpiForWindow(window), 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
         if (!replacement) return;
@@ -209,6 +245,7 @@ public:
         SendMessageW(status, WM_SETFONT, reinterpret_cast<WPARAM>(replacement), TRUE); sidebar.setFont(replacement);
         tagBar.setFont(replacement);
         if (font) DeleteObject(font); font = replacement;
+        refreshToolbarIcons();
     }
     void layout() {
         if (!view || !status || !sidebar.window) return;
@@ -216,14 +253,15 @@ public:
         SendMessageW(status, WM_SIZE, 0, 0);
         const int statusHeight = full ? 0 : px(24);
         const int tagHeight = full ? 0 : tagBar.preferredHeight(width), bottom = statusHeight + tagHeight;
-        int x = px(8), y = px(7);
-        for (auto button : buttons) {
-            ShowWindow(button, full ? SW_HIDE : SW_SHOW); int id = GetDlgCtrlID(button);
-            int w = px(id == FitPage ? 86 : (id == Dual || id == DualReverse) ? 75 : 65);
-            if (x > px(8) && x + w > width - px(8)) { x = px(8); y += px(35); }
-            MoveWindow(button, x, y, w, px(28), TRUE); x += w + px(5);
+        if (full) SendMessageW(buttonTips, TTM_POP, 0, 0);
+        int x = px(8), y = px(4);
+        for (size_t i = 0; i < buttons.size(); ++i) {
+            auto button = buttons[i]; ShowWindow(button, full ? SW_HIDE : SW_SHOW);
+            if (toolbarButtons[i].group && x > px(8)) x += px(8);
+            if (x > px(8) && x + px(28) > width - px(8)) { x = px(8); y += px(30); }
+            MoveWindow(button, x, y, px(28), px(28), TRUE); x += px(30);
         }
-        const int top = full ? 0 : y + px(35);
+        const int top = full ? 0 : y + px(32);
         ShowWindow(status, full ? SW_HIDE : SW_SHOW);
         ShowWindow(tagBar.window, full ? SW_HIDE : SW_SHOW);
         if (!full) MoveWindow(tagBar.window, 0, std::max(0, height - bottom), width, tagHeight, TRUE);
@@ -338,6 +376,7 @@ public:
         CheckMenuItem(mainMenu, Direction, MF_BYCOMMAND | (preferences.rtl ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuRadioItem(mainMenu, FitPage, Actual, FitPage + preferences.fit, MF_BYCOMMAND);
         Button_SetCheck(GetDlgItem(window, FitPage), preferences.fit == 0 ? BST_CHECKED : BST_UNCHECKED);
+        updatePageControls();
     }
     void saveSidebar() {
         if (!store) return;
@@ -350,6 +389,16 @@ public:
         for (int i = 0; i < static_cast<int>(rows.size()); ++i)
             if (lower(rows[i].path.lexically_normal().wstring()) == current) return i;
         return -1;
+    }
+    void updatePageControls() {
+        bool ready = first && !opening && !busy && !entries.empty();
+        bool wideHalf = ready && state.mode == 2 && first->width > first->height;
+        for (auto [id, enabled] : {std::pair{FirstPage, ready && (state.page > 0 || (wideHalf && state.half != 0))},
+                std::pair{LastPage, ready && (state.page + 1 < static_cast<int>(entries.size()) || (wideHalf && state.half == 0))},
+                std::pair{AddBookmark, ready}}) {
+            EnableWindow(GetDlgItem(window, id), enabled);
+            EnableMenuItem(mainMenu, id, MF_BYCOMMAND | (enabled ? MF_ENABLED : MF_GRAYED));
+        }
     }
     void updateBookControls() {
         int index = currentBookIndex();
@@ -411,10 +460,7 @@ public:
         readerGeneration = reader->open(bookPath, bookId, state, pendingPassword, pendingRemember, pendingPasswordReplacement);
         setStatus(L"正在打开漫画… 可按 Esc 取消");
     }
-    void saveReading() {
-        if (store && !bookId.empty() && first && !opening) store->saveReading(bookId, state);
-    }
-    void openPath(fs::path path, bool keepCatalog = false, BookStart start = BookStart::Saved) {
+    void openPath(fs::path path, bool keepCatalog = false, BookStart start = BookStart::First, const ReadingState* bookmark = nullptr) {
         if (!reader) return;
         std::error_code ec;
         std::wstring chosenImage;
@@ -422,12 +468,11 @@ public:
         if (!fs::exists(path, ec)) throw std::runtime_error("文件或目录不存在");
         if (!fs::is_directory(path, ec) && !isArchive(path)) throw std::runtime_error("不支持此文件格式");
         auto absolute = fs::absolute(path).lexically_normal();
-        if (keepCatalog && lower(absolute.wstring()) == lower(bookPath.wstring()) && (opening || first)) return;
-        saveReading();
-        auto id = store->ensureBook(absolute); auto saved = store->reading(id);
-        bookPath = absolute; bookId = id; state = saved; preferences.apply(state);
+        if (!bookmark && keepCatalog && lower(absolute.wstring()) == lower(bookPath.wstring()) && (opening || first)) return;
+        auto id = store->ensureBook(absolute);
+        bookPath = absolute; bookId = id; state = bookmark ? *bookmark : ReadingState{}; preferences.apply(state);
         if (!chosenImage.empty()) state.entry = chosenImage;
-        if (start != BookStart::Saved) { state.entry.clear(); state.page = start == BookStart::First ? 0 : std::numeric_limits<int>::max(); state.half = start == BookStart::Last ? 1 : 0; }
+        if (!bookmark && start == BookStart::Last) { state.entry.clear(); state.page = std::numeric_limits<int>::max(); state.half = 1; }
         state.mode = std::clamp(state.mode, 0, 2); state.fit = std::clamp(state.fit, 0, 3); state.half = std::clamp(state.half, 0, 1); state.zoom = std::clamp(state.zoom, .05, 16.0);
         entries.clear(); first.reset(); second.reset(); bitmap1.Reset(); bitmap2.Reset(); opening = busy = true; requestedPage = state.page;
         panX = panY = 0; pendingPassword.reset(); pendingRemember = false; pendingPasswordReplacement = 0;
@@ -445,17 +490,38 @@ public:
         int current = currentBookIndex(), index = current + delta;
         if (current < 0 || index < 0 || index >= static_cast<int>(rows.size())) return false;
         revealOpenedBook = false;
-        openPath(rows[index].path, true, pageBoundary ? (delta > 0 ? BookStart::First : BookStart::Last) : BookStart::Saved);
+        openPath(rows[index].path, true, pageBoundary && delta < 0 ? BookStart::Last : BookStart::First);
         selectBookRow(index); return true;
+    }
+    void addBookmark() {
+        if (!first || busy || opening || entries.empty()) throw std::runtime_error("请等待漫画页面读取完成后再添加书签");
+        store->saveBookmark(bookId, state);
+        setStatus(L"书签已保存：" + bookPath.filename().wstring() + L" · 第 " + std::to_wstring(state.page + 1) + L" 页");
+    }
+    void openBookmark(const Bookmark& bookmark) {
+        fs::path path = bookmark.path;
+        auto found = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.id == bookmark.bookId; });
+        if (found != rows.end()) path = found->path;
+        std::error_code error;
+        if (!fs::exists(path, error)) throw std::runtime_error("书签对应的文件或目录已不存在，请先浏览其新位置");
+        if (fileIdentity(path) != bookmark.bookId) throw std::runtime_error("书签对应的文件已被替换，无法跳转");
+        revealOpenedBook = true;
+        openPath(path, found != rows.end(), BookStart::First, &bookmark.state);
     }
     void refreshPage(bool backwards = false) {
         if (!reader || entries.empty() || opening) return;
         busy = true; readerGeneration = reader->load(requestedPage, state, backwards); setStatus(L"正在读取页面… 可按 Esc 取消");
     }
+    void jumpEdge(bool last) {
+        if (entries.empty() || opening) return;
+        requestedPage = last ? static_cast<int>(entries.size()) - 1 : 0;
+        state.half = last && state.mode == 2 ? 1 : 0;
+        refreshPage();
+    }
     void turn(int delta) {
         if (entries.empty() || opening) return;
         if (state.mode == 2 && first && first->width > first->height && !busy) {
-            if ((delta > 0 && state.half == 0) || (delta < 0 && state.half == 1)) { state.half = delta > 0 ? 1 : 0; panX = panY = 0; saveReading(); updateStatus(); InvalidateRect(view, nullptr, FALSE); return; }
+            if ((delta > 0 && state.half == 0) || (delta < 0 && state.half == 1)) { state.half = delta > 0 ? 1 : 0; panX = panY = 0; updateStatus(); InvalidateRect(view, nullptr, FALSE); return; }
         }
         int step = delta > 0 && state.mode == 1 && second ? 2 : 1;
         if (!busy && ((delta > 0 && requestedPage + step >= static_cast<int>(entries.size())) || (delta < 0 && requestedPage == 0))) {
@@ -491,7 +557,7 @@ public:
         // 解码结果只带回阅读位置；全局开关和当前缩放以界面的最新输入为准。
         state.page = event->state.page; state.entry = event->state.entry; state.half = event->state.half; preferences.apply(state);
         requestedPage = state.page; first = std::move(event->first); second = std::move(event->second);
-        busy = false; bitmapsDirty = true; panX = panY = 0; saveReading(); updateStatus(); updateReadingControls(); InvalidateRect(view, nullptr, FALSE);
+        busy = false; bitmapsDirty = true; panX = panY = 0; updateStatus(); updateReadingControls(); InvalidateRect(view, nullptr, FALSE);
         revealCurrentBook(); updateBookControls();
     }
     void acceptCatalog(std::unique_ptr<CatalogEvent> event, bool sorting = false) {
@@ -540,20 +606,23 @@ public:
         SetFocus(!full && IsWindow(fullscreenFocus) && IsWindowVisible(fullscreenFocus) ? fullscreenFocus : view);
     }
     void passwordDialog();
+    void bookmarksDialog();
     void command(int id) {
         if (id == Exit) { SendMessageW(window, WM_CLOSE, 0, 0); return; }
         if (id == Fullscreen) { fullScreen(); return; }
         if (id == About) {
             MessageBoxW(window, L"ComicViewerEx\n\n单击列表打开漫画，上下键连续切换；Ctrl/Shift 多选用于打标。\n"
-                L"上一本／下一本按当前列表排序切书，恢复各书进度；末页继续向后翻进入下一本首页，首页向前翻进入上一本末页。\n"
-                L"启动恢复阅读时，列表选中当前文件并滚动到可见位置。\n"
+                L"上一本／下一本按当前列表排序切书，每次从第一页开始；末页继续向后翻进入下一本首页，首页向前翻进入上一本末页。\n"
+                L"启动重新打开上次漫画时从第一页开始，列表选中当前文件并滚动到可见位置。\n"
+                L"图标按钮悬停可查看说明；Home／End 跳到当前漫画的第一页／最后一页。\n"
+                L"不自动记录各书阅读位置；Ctrl+B 手动保存书签，“书签管理”可跳转或删除，一本漫画可有多个书签。\n"
                 L"点击列表标题切换升降序；右键标题选择标签、大小、创建时间、修改时间列。\n"
                 L"点击画布左半边上一页、右半边下一页；左键拖动平移。\n"
                 L"←/→、PgUp/PgDn 或滚轮翻页；Backspace 上一页；空格、回车下一页；Ctrl+滚轮缩放。\n"
                 L"鼠标中键或 F11 切换全屏，Esc 退出全屏或取消读取。\n"
                 L"1/2/3 切换单页、左右双页、宽图分页；右左双页通过菜单或工具栏选择。\n"
                 L"双页从当前任意页开始配对，Ctrl+G 可指定起页（如第 2–3 页）。\nF/W/H/0 调整适应方式。\n"
-                L"阅读模式、方向和适应方式全局保存，进度和缩放倍数按书保存。\n\n"
+                L"阅读模式、方向和适应方式全局保存；位置和缩放仅手动保存在书签中。\n\n"
                 L"拖动侧栏标题至窗口左右边缘切换停靠，拖动分隔线调整宽度。\n点击路径下拉目录树，选择目录后收起。\n"
                 L"筛选页签勾选立即生效；打标页签勾选后添加或移除，可同时关联多个标签。底部气泡显示选中文件标签，点击切换筛选。\n"
                 L"文件 → 密码管理可按行导入、单条修改及多选删除候选密码。\n"
@@ -567,6 +636,9 @@ public:
         else if (id == Next) turn(1);
         else if (id == PreviousBook) adjacentBook(-1);
         else if (id == NextBook) adjacentBook(1);
+        else if (id == FirstPage || id == LastPage) jumpEdge(id == LastPage);
+        else if (id == AddBookmark) addBookmark();
+        else if (id == Bookmarks) bookmarksDialog();
         else if ((id >= Single && id <= Direction) || id == DualReverse || (id >= FitPage && id <= Actual)) {
             bool pageMode = (id >= Single && id <= Split) || id == DualReverse;
             auto changed = preferences;
@@ -579,9 +651,9 @@ public:
                 state.half = 0; second.reset(); bitmap2.Reset(); bitmapsDirty = true;
                 if (opening) submitOpen(); else refreshPage();
             } else if (id >= FitPage && id <= Actual) { state.zoom = 1; panX = panY = 0; }
-            saveReading(); InvalidateRect(view, nullptr, FALSE);
+            InvalidateRect(view, nullptr, FALSE);
         }
-        else if (id == ZoomIn || id == ZoomOut) { state.zoom = std::clamp(state.zoom * (id == ZoomIn ? 1.2 : 1 / 1.2), .05, 16.0); saveReading(); InvalidateRect(view, nullptr, FALSE); }
+        else if (id == ZoomIn || id == ZoomOut) { state.zoom = std::clamp(state.zoom * (id == ZoomIn ? 1.2 : 1 / 1.2), .05, 16.0); InvalidateRect(view, nullptr, FALSE); }
         else if (id == Jump && !entries.empty()) { Input input{L"跳转", L"页码（1–" + std::to_wstring(entries.size()) + L"）", std::to_wstring(state.page + 1)}; if (prompt(window, input)) { size_t end{}; int page{}; try { page = std::stoi(input.value, &end); } catch (...) { throw std::runtime_error("请输入有效页码"); } if (end != input.value.size() || page < 1 || page > static_cast<int>(entries.size())) throw std::runtime_error("页码超出范围"); requestedPage = page - 1; state.half = 0; refreshPage(); } }
         else if (id == CancelRead) { readerGeneration = reader->cancel(); busy = opening = false; pendingPassword.reset(); requestedPage = state.page; if (full) fullScreen(); setStatus(L"已取消读取"); }
         else if (id == Refresh || id == Recursive || id == MatchMode) scan();
@@ -658,17 +730,101 @@ public:
     }
     void shutdown() {
         shuttingDown = true;
-        try { saveReading(); } catch (const std::exception& e) { showError(window, wide(e.what())); }
         catalog.reset(); reader.reset();
         MSG message{};
         while (PeekMessageW(&message, window, WM_READER, WM_CATALOG, PM_REMOVE)) { if (message.message == WM_READER) delete reinterpret_cast<ReaderEvent*>(message.lParam); else delete reinterpret_cast<CatalogEvent*>(message.lParam); }
         store.reset(); first.reset(); second.reset(); bitmap1.Reset(); bitmap2.Reset(); target.Reset();
         sidebar.destroy();
         tagBar.destroy();
+        if (buttonTips) { DestroyWindow(buttonTips); buttonTips = nullptr; }
+        for (size_t i = 0; i < buttonIcons.size(); ++i) {
+            SendMessageW(buttons[i], BM_SETIMAGE, IMAGE_ICON, 0);
+            if (buttonIcons[i]) DestroyIcon(buttonIcons[i]);
+        }
         if (font) DeleteObject(font);
         SetMenu(window, nullptr); if (mainMenu) DestroyMenu(mainMenu);
     }
 };
+
+struct BookmarkDialog { Application* app; std::vector<Bookmark> rows; std::optional<Bookmark> target; };
+int bookmarkSelection(HWND window, const BookmarkDialog& data) {
+    int index = ListView_GetNextItem(GetDlgItem(window, IDC_BOOKMARK_LIST), -1, LVNI_SELECTED);
+    return index >= 0 && index < static_cast<int>(data.rows.size()) ? index : -1;
+}
+void updateBookmarkControls(HWND window, const BookmarkDialog& data) {
+    bool selected = bookmarkSelection(window, data) >= 0;
+    EnableWindow(GetDlgItem(window, IDC_BOOKMARK_OPEN), selected);
+    EnableWindow(GetDlgItem(window, IDC_BOOKMARK_DELETE), selected);
+}
+void fillBookmarks(HWND window, BookmarkDialog& data) {
+    auto rows = data.app->store->bookmarks();
+    HWND list = GetDlgItem(window, IDC_BOOKMARK_LIST);
+    ListView_DeleteAllItems(list); data.rows = std::move(rows);
+    for (int i = 0; i < static_cast<int>(data.rows.size()); ++i) {
+        const auto& bookmark = data.rows[i];
+        std::wstring name = bookmark.path.filename().wstring();
+        std::wstring position = L"第 " + std::to_wstring(bookmark.state.page + 1) + L" 页" + (bookmark.state.half ? L" · 后半页" : L"");
+        LVITEMW item{}; item.mask = LVIF_TEXT; item.iItem = i; item.pszText = name.data();
+        ListView_InsertItem(list, &item);
+        ListView_SetItemText(list, i, 1, position.data());
+        ListView_SetItemText(list, i, 2, const_cast<wchar_t*>(bookmark.state.entry.c_str()));
+    }
+    std::wstring summary = L"共 " + std::to_wstring(data.rows.size()) + L" 个手动书签";
+    SetDlgItemTextW(window, IDC_BOOKMARK_STATUS, summary.c_str()); updateBookmarkControls(window, data);
+}
+INT_PTR CALLBACK bookmarksProc(HWND window, UINT message, WPARAM w, LPARAM l) {
+    auto data = reinterpret_cast<BookmarkDialog*>(GetWindowLongPtrW(window, DWLP_USER));
+    try {
+        if (message == WM_INITDIALOG) {
+            data = reinterpret_cast<BookmarkDialog*>(l); SetWindowLongPtrW(window, DWLP_USER, l);
+            HWND list = GetDlgItem(window, IDC_BOOKMARK_LIST);
+            ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+            RECT area{}; GetClientRect(list, &area);
+            int dpi = static_cast<int>(GetDpiForWindow(window)), nameWidth = MulDiv(160, dpi, 96), positionWidth = MulDiv(105, dpi, 96);
+            const wchar_t* names[] = {L"漫画", L"位置", L"图片条目"};
+            const int widths[] = {nameWidth, positionWidth, std::max(MulDiv(160, dpi, 96), static_cast<int>(area.right) - nameWidth - positionWidth - MulDiv(24, dpi, 96))};
+            for (int i = 0; i < 3; ++i) {
+                LVCOLUMNW column{}; column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+                column.pszText = const_cast<wchar_t*>(names[i]); column.cx = widths[i]; column.iSubItem = i;
+                ListView_InsertColumn(list, i, &column);
+            }
+            updateBookmarkControls(window, *data); fillBookmarks(window, *data); return TRUE;
+        }
+        if (!data) return FALSE;
+        if (message == WM_NOTIFY) {
+            auto header = reinterpret_cast<NMHDR*>(l);
+            if (header->hwndFrom == GetDlgItem(window, IDC_BOOKMARK_LIST)) {
+                if (header->code == LVN_ITEMCHANGED) updateBookmarkControls(window, *data);
+                else if (header->code == NM_DBLCLK ||
+                    (header->code == LVN_KEYDOWN && reinterpret_cast<NMLVKEYDOWN*>(l)->wVKey == VK_RETURN))
+                    SendMessageW(window, WM_COMMAND, IDC_BOOKMARK_OPEN, 0);
+            }
+        }
+        if (message == WM_COMMAND) {
+            int id = LOWORD(w);
+            if (id == IDOK || id == IDCANCEL) { EndDialog(window, id); return TRUE; }
+            int index = bookmarkSelection(window, *data);
+            if (index >= 0 && id == IDC_BOOKMARK_OPEN) {
+                data->target = data->rows[index]; EndDialog(window, id); return TRUE;
+            }
+            if (index >= 0 && id == IDC_BOOKMARK_DELETE) {
+                const auto bookmark = data->rows[index];
+                std::wstring question = L"删除“" + bookmark.path.filename().wstring() + L"”第 " + std::to_wstring(bookmark.state.page + 1) + L" 页的这个书签？";
+                if (MessageBoxW(window, question.c_str(), L"删除书签", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                    data->app->store->deleteBookmark(bookmark.id); fillBookmarks(window, *data);
+                }
+                return TRUE;
+            }
+        }
+    } catch (const std::exception& error) { showError(window, wide(error.what())); }
+    return FALSE;
+}
+void Application::bookmarksDialog() {
+    BookmarkDialog data{this};
+    if (DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_BOOKMARKS), window, bookmarksProc, reinterpret_cast<LPARAM>(&data)) == -1)
+        throw std::runtime_error("无法打开书签管理窗口");
+    if (data.target) openBookmark(*data.target);
+}
 
 struct PasswordDialog { Application* app; std::vector<Password> rows; };
 std::vector<int> passwordSelection(HWND window) {
@@ -878,7 +1034,7 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int show) {
         if (app.sidebar.preTranslate(message)) continue;
         if (message.message == WM_KEYDOWN && (message.hwnd == window || IsChild(window, message.hwnd))) {
             bool ctrl = GetKeyState(VK_CONTROL) < 0; int id = 0;
-            if (ctrl) { if (message.wParam == 'O') id = Open; else if (message.wParam == 'D') id = ReadFolder; else if (message.wParam == 'L') id = Library; else if (message.wParam == 'G') id = Jump; }
+            if (ctrl) { if (message.wParam == 'O') id = Open; else if (message.wParam == 'D') id = ReadFolder; else if (message.wParam == 'L') id = Library; else if (message.wParam == 'G') id = Jump; else if (message.wParam == 'B') id = AddBookmark; }
             else if (message.wParam == VK_F11) id = Fullscreen;
             else if (message.wParam == VK_ESCAPE) id = CancelRead;
             else if (message.wParam == VK_F5) id = Refresh;
@@ -886,6 +1042,7 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int show) {
                 switch (message.wParam) {
                 case VK_RIGHT: case VK_NEXT: case VK_SPACE: case VK_RETURN: id = Next; break;
                 case VK_LEFT: case VK_PRIOR: case VK_BACK: id = Previous; break;
+                case VK_HOME: id = FirstPage; break; case VK_END: id = LastPage; break;
                 case '1': id = Single; break; case '2': id = Dual; break; case '3': id = Split; break;
                 case 'F': id = FitPage; break; case 'W': id = FitWidth; break; case 'H': id = FitHeight; break; case '0': id = Actual; break;
                 case VK_ADD: case VK_OEM_PLUS: id = ZoomIn; break; case VK_SUBTRACT: case VK_OEM_MINUS: id = ZoomOut; break;

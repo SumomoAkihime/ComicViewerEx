@@ -287,6 +287,13 @@ Store::Store(const fs::path& file)
                   "fit INTEGER NOT NULL DEFAULT 0, rtl INTEGER NOT NULL DEFAULT 0, "
                   "zoom REAL NOT NULL DEFAULT 1.0)",
              "创建阅读状态表失败");
+        exec(db_, "CREATE TABLE IF NOT EXISTS bookmarks ("
+                  "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                  "book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE, "
+                  "entry TEXT NOT NULL, page INTEGER NOT NULL CHECK(page>=0), "
+                  "half INTEGER NOT NULL CHECK(half IN (0,1)), zoom REAL NOT NULL, "
+                  "UNIQUE(book_id,entry,half))",
+             "创建书签表失败");
         exec(db_, "CREATE TABLE IF NOT EXISTS tags ("
                   "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE)",
              "创建标签表失败");
@@ -390,6 +397,50 @@ void Store::saveReading(const std::string& book, const ReadingState& state)
     statement.bindInt(7, state.rtl ? 1 : 0);
     statement.bindDouble(8, state.zoom);
     statement.step();
+}
+
+std::vector<Bookmark> Store::bookmarks()
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    Statement statement(db_, "SELECT m.id,m.book_id,b.path,m.entry,m.page,m.half,m.zoom "
+                             "FROM bookmarks m JOIN books b ON b.id=m.book_id ORDER BY m.id DESC",
+                        "读取书签失败");
+    std::vector<Bookmark> result;
+    while (statement.step() == SQLITE_ROW) {
+        Bookmark bookmark;
+        bookmark.id = sqlite3_column_int64(statement.get(), 0);
+        bookmark.bookId = columnText(statement.get(), 1);
+        bookmark.path = wide(columnText(statement.get(), 2));
+        bookmark.state.entry = wide(columnText(statement.get(), 3));
+        bookmark.state.page = sqlite3_column_int(statement.get(), 4);
+        bookmark.state.half = sqlite3_column_int(statement.get(), 5);
+        bookmark.state.zoom = sqlite3_column_double(statement.get(), 6);
+        result.push_back(std::move(bookmark));
+    }
+    return result;
+}
+
+void Store::saveBookmark(const std::string& book, const ReadingState& state)
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    requireBook(db_, book);
+    if (state.entry.empty() || state.page < 0 || state.page == std::numeric_limits<int>::max() ||
+        state.half < 0 || state.half > 1 || !std::isfinite(state.zoom) || state.zoom < .05 || state.zoom > 16)
+        throw std::runtime_error("书签位置或缩放无效");
+    Statement statement(db_, "INSERT INTO bookmarks(book_id,entry,page,half,zoom) VALUES(?1,?2,?3,?4,?5) "
+                             "ON CONFLICT(book_id,entry,half) DO UPDATE SET page=excluded.page,zoom=excluded.zoom",
+                        "保存书签失败");
+    statement.bindText(1, book); statement.bindText(2, state.entry);
+    statement.bindInt(3, state.page); statement.bindInt(4, state.half); statement.bindDouble(5, state.zoom);
+    statement.step();
+}
+
+void Store::deleteBookmark(int64_t id)
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    Statement statement(db_, "DELETE FROM bookmarks WHERE id=?1", "删除书签失败");
+    statement.bindInt64(1, id); statement.step();
+    if (!sqlite3_changes(db_)) throw std::runtime_error("书签不存在");
 }
 
 ReadingPreferences Store::readingPreferences()

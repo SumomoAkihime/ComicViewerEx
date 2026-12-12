@@ -1,6 +1,7 @@
 /build/
 /dist/
 /test-output/
+/temp/
 /参考/
 /data/
 /.vs/

@@ -12,6 +12,9 @@ public:
     std::string ensureBook(const fs::path& path);
     ReadingState reading(const std::string& book);
     void saveReading(const std::string& book, const ReadingState& state);
+    std::vector<Bookmark> bookmarks();
+    void saveBookmark(const std::string& book, const ReadingState& state);
+    void deleteBookmark(int64_t id);
     ReadingPreferences readingPreferences();
     void saveReadingPreferences(const ReadingPreferences& preferences);
     std::wstring setting(const std::string& key, const std::wstring& fallback = L"");
